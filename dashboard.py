@@ -102,13 +102,23 @@ def load_runs():
         except (OSError, json.JSONDecodeError):
             pass
 
+        # Staleness: a "running" run whose metrics.jsonl hasn't been written in >120s was
+        # killed/crashed but never updated its status -> mark "stale" so it stops
+        # masquerading as a live run.
+        meta_status = meta.get("status", "unknown")
+        try:
+            fresh = (time.time() - os.path.getmtime(os.path.join(run_path, "metrics.jsonl"))) < 120
+        except OSError:
+            fresh = False
+        status = "stale" if (meta_status == "running" and not fresh) else meta_status
+
         arm = meta.get("arm", "unknown")
         runs.append({
             "run_id": meta.get("run_id", run_id),
             "arm": arm,
             "model": meta.get("model", "-"),
             "n_params": meta.get("n_params"),
-            "status": meta.get("status", "unknown"),
+            "status": status,
             "data": meta.get("data", "-"),
             "color": ARM_COLORS.get(arm, DEFAULT_COLOR),
             "latest_step": latest.get("step"),
@@ -126,7 +136,8 @@ def load_runs():
     MIN_PARAMS = 5e8
     runs = [r for r in runs
             if (r.get("n_params") or 0) >= MIN_PARAMS
-            and (r.get("status") == "running" or (r.get("latest_step") or 0) >= 100)]
+            and (r.get("status") == "running"
+                 or (r.get("status") == "done" and (r.get("latest_step") or 0) >= 1000))]
     # Stable order: group by arm (ARMS order), then by run_id.
     runs.sort(key=lambda r: (ARMS.index(r["arm"]) if r["arm"] in ARMS else 99, r["run_id"]))
     return runs
@@ -380,9 +391,9 @@ PAGE = r"""<!DOCTYPE html>
         <span id="xtoggle">
           <button class="xbtn on" data-x="step">step</button><button class="xbtn" data-x="tokens">tokens</button>
         </span>
-        <span class="muted" style="font-weight:400;font-size:.7em;">&nbsp; y</span>
-        <span id="ytoggle">
-          <button class="xbtn on" data-y="linear">linear</button><button class="xbtn" data-y="log">log</button>
+        <span class="muted" style="font-weight:400;font-size:.7em;">&nbsp; x-scale</span>
+        <span id="xstoggle">
+          <button class="xbtn on" data-xs="linear">lin</button><button class="xbtn" data-xs="log">log</button>
         </span>
         <span class="muted" style="font-weight:400;font-size:.7em;">&nbsp; smooth</span>
         <span id="stoggle">
@@ -466,8 +477,8 @@ function fmtRho(x){ return (x==null) ? "<span class='muted'>—</span>" : Number
 
 let lastRuns = [];
 let xmode = "step";   // "step" | "tokens"
-let ymode = "linear"; // "linear" | "log"
-let smooth = true;    // EMA-smooth the loss so the slow descent shows through per-step noise
+let xscale = "linear"; // x-axis scale: "linear" | "log" (log reveals the power-law tail)
+let smooth = true;     // centered moving-average smoothing: denoise without lag
 
 function render(d){
   document.getElementById("now").textContent = d.now;
@@ -558,25 +569,35 @@ function render(d){
   drawChart();
 }
 
-function ema(pts, a){  // exponential moving average over [step,loss] pairs
-  let s = null;
-  return pts.map(p => { s = (s == null) ? p[1] : a*p[1] + (1-a)*s; return {x: p[0], y: s}; });
+function smoothCurve(pts){  // centered moving average, window ~4% of points (min 5) -> no lag
+  const n = pts.length;
+  if (n < 5) return pts.map(p => ({x: p[0], y: p[1]}));
+  const half = Math.floor(Math.max(5, Math.round(0.04 * n)) / 2);
+  const ps = [0];
+  for (let i = 0; i < n; i++) ps.push(ps[i] + pts[i][1]);
+  const out = [];
+  for (let i = 0; i < n; i++){
+    const a = Math.max(0, i - half), b = Math.min(n - 1, i + half);
+    out.push({x: pts[i][0], y: (ps[b+1] - ps[a]) / (b - a + 1)});
+  }
+  return out;
 }
 function drawChart(){
   const useTok = xmode === "tokens";
+  const xtype = (xscale === "log") ? "logarithmic" : "linear";
   const datasets = lastRuns
     .filter(r => (useTok ? r.curve_tok : r.curve).length)
     .map(r => {
       const raw = (useTok ? r.curve_tok : r.curve);
+      let pts = smooth ? smoothCurve(raw) : raw.map(p => ({x: p[0], y: p[1]}));
+      if (xtype === "logarithmic") pts = pts.filter(p => p.x > 0);  // log axis can't show x=0
       return {
-        label: r.run_id,
-        data: smooth ? ema(raw, 0.1) : raw.map(p => ({x: p[0], y: p[1]})),
+        label: r.run_id, data: pts,
         borderColor: r.color, backgroundColor: r.color,
         borderWidth: 2, pointRadius: 0, tension: .15,
       };
     });
   document.getElementById("noruns").style.display = datasets.length ? "none" : "block";
-  const ytype = (ymode === "log") ? "logarithmic" : "linear";
   if (!chart){
     chart = new Chart(document.getElementById("chart"), {
       type: "line",
@@ -584,9 +605,9 @@ function drawChart(){
       options: {
         animation: false, maintainAspectRatio: false,
         scales: {
-          x: { type:"linear", title:{display:true,text:xmode,color:"#9aa3b2"},
+          x: { type: xtype, title:{display:true,text:xmode,color:"#9aa3b2"},
                ticks:{color:"#9aa3b2"}, grid:{color:"#23272f"} },
-          y: { type: ytype, title:{display:true,text:"loss (nats)",color:"#9aa3b2"},
+          y: { type:"linear", title:{display:true,text:"loss (nats)",color:"#9aa3b2"},
                ticks:{color:"#9aa3b2"}, grid:{color:"#23272f"} }
         },
         plugins: { legend: { labels: { color:"#e6e8ee" } } }
@@ -595,7 +616,7 @@ function drawChart(){
   } else {
     chart.data.datasets = datasets;
     chart.options.scales.x.title.text = xmode;
-    chart.options.scales.y.type = ytype;
+    chart.options.scales.x.type = xtype;
     chart.update();
   }
 }
@@ -605,7 +626,7 @@ document.addEventListener("click", (e) => {
   const b = e.target.closest(".xbtn");
   if (!b) return;
   if (b.dataset.x !== undefined) xmode = b.dataset.x;
-  else if (b.dataset.y !== undefined) ymode = b.dataset.y;
+  else if (b.dataset.xs !== undefined) xscale = b.dataset.xs;
   else if (b.dataset.s !== undefined) smooth = (b.dataset.s === "on");
   else return;
   // toggle the 'on' class only within this button's own group
