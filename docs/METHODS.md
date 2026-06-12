@@ -45,8 +45,17 @@ all-layer sliding-window attention (window 512), vocab 262144. We use the **text
 (E4B is multimodal). Arms 2/3 replace the 262k-vocab embedding + LM head with the 64-token
 protein vocab + MLM head, and run attention **bidirectionally** (sliding window becomes symmetric
 ±512). Arm 3 additionally loads pretrained weights and runs an LLM2Vec-style adaptation stage
-(causal→bidirectional is OOD for the weights; a short MLM phase recovers it). TBD: tie vs untie
-embeddings; arm-3 adaptation budget.
+(causal→bidirectional is OOD for the weights; a short MLM phase recovers it).
+
+Implementation (`src/models_gemma.py`, validated): built on HF `transformers.Gemma4TextModel`
+(text backbone only). **Bidirectionality via `config.is_causal=False`** — transformers 5.11 has
+native LLM2Vec support that falls back to bidirectional (and symmetric ±512 sliding-window) masks;
+also set `use_bidirectional_attention="all"` so fast attention paths honor it. No monkey-patching.
+Empirically verified bidirectional (changing a late token shifts an early position's logits;
+causal control = exactly 0). Embeddings **untied** (separate `Linear(hidden,64)` MLM head, like
+ESMC). Gemma4's Per-Layer-Embeddings (`embed_tokens_per_layer`) is also resized to the 64-token
+vocab (NLP-indexed → re-init for arm 3). Treat the released E4B `config.json` as authoritative
+(2 KV heads, head_dim 256), not the transformers default. arm-3 adaptation budget: TBD.
 
 ## 3. Tokenization
 ESM Cambrian sequence tokenizer: 33 tokens = `<cls> <pad> <eos> <unk>` + 20 standard amino acids
@@ -69,10 +78,16 @@ length (512 + 2 special tokens for the prototype). Taxonomy (`TaxID=` in UniRef 
 NCBI taxdump retained for the species-conditioning experiments. TBD: exact mixture/curriculum,
 token budget (single-GPU → fixed sub-ESMC budget; see compute note), dedup/n_eff sampling.
 
-## 6. Optimization (TBD — filled when train loop is built)
-Planned: AdamW (β1=0.9, β2=0.95), µP LR transfer (proxy d=512/L=16; LR ∝ 1/width·1/√depth,
-constant LR×WD product), WSD schedule (warmup → stable → decay to 0.1× peak), gradient clip 1.0,
-bf16 (fp8 optional). Held identical across arms; same token budget.
+## 6. Optimization
+Implemented in `src/train.py` (model-agnostic MLM loop): AdamW (β1=0.9, β2=0.95, weight_decay
+0.1), gradient clip 1.0, bf16 autocast. Loss = token-mean cross-entropy over masked positions
+(ignore_index=-100). At smoke scale: linear warmup (20 steps) → cosine decay to 0.1× peak; swap
+to full WSD + µP LR transfer (proxy d=512/L=16; LR ∝ 1/width·1/√depth, constant LR×WD product)
+for full runs. Held identical across arms; same token budget. TBD: ESMC's per-sequence length
+weighting (not yet applied — current loss is plain token-mean).
+
+Validation (smoke): ESMC arm (54.9M µP-proxy, d512/h8/L16) on UniRef50 — loss 4.35→2.58 nats in
+300 steps (< ln(20)≈3.0 random baseline), ~5.4 GB GPU. Confirms the arm-1 path end-to-end.
 
 ## 7. Evaluation
 - ProteinGym variant-effect (substitutions; ESM masked-marginal scoring `logP(mut|ctx) −
