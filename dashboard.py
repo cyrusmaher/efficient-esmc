@@ -12,6 +12,7 @@ Static / cached:
 Start:  /home/cyrus/miniconda3/envs/ml/bin/python /home/cyrus/projects/protein-lm/dashboard.py
 """
 import json
+import math
 import os
 import re
 import subprocess
@@ -95,7 +96,9 @@ def load_runs():
         spearman = None
         try:
             with open(os.path.join(run_path, "proteingym.json")) as f:
-                spearman = json.load(f).get("mean_spearman")
+                val = json.load(f).get("mean_spearman")
+            if isinstance(val, (int, float)) and math.isfinite(val):
+                spearman = val  # guard against NaN -> invalid JSON -> dashboard stops updating
         except (OSError, json.JSONDecodeError):
             pass
 
