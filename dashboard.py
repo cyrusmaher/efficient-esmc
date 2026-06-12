@@ -121,6 +121,12 @@ def load_runs():
             "curve": curve,
             "curve_tok": curve_tok,
         })
+    # Hide tiny smoke/validation runs (9M-55M) and aborted run-checks; show only the real
+    # >=0.5B comparison runs that actually trained (>=100 steps) plus anything live now.
+    MIN_PARAMS = 5e8
+    runs = [r for r in runs
+            if (r.get("n_params") or 0) >= MIN_PARAMS
+            and (r.get("status") == "running" or (r.get("latest_step") or 0) >= 100)]
     # Stable order: group by arm (ARMS order), then by run_id.
     runs.sort(key=lambda r: (ARMS.index(r["arm"]) if r["arm"] in ARMS else 99, r["run_id"]))
     return runs
