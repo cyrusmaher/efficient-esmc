@@ -8,13 +8,17 @@ Controlled comparison of protein masked language models, matched on non-embeddin
 (~3.85B), all trained as **bidirectional MLM encoders**:
 - **Arm 1 — ESMC-arch (from scratch).** The ESM Cambrian architecture (Candido et al., bioRxiv
   2026.06.03.729735), instantiated at the matched size.
-- **Arm 2 — Gemma-arch (from scratch).** The Gemma 4 E4B text architecture, randomly
+- **Arm 2 — Gemma-arch (from scratch).** The Gemma 4 E2B text architecture, randomly
   initialized, made bidirectional with an MLM head.
-- **Arm 3 — Gemma pretrained (transfer).** The released Gemma 4 E4B text backbone, converted to
-  a bidirectional MLM encoder (LLM2Vec-style) and continued-trained on proteins.
+- **Arm 3 — Gemma pretrained (transfer).** The released Gemma 4 E2B text backbone, converted to
+  a bidirectional MLM encoder (LLM2Vec-style), token + per-layer (PLE) embeddings re-initialized
+  for the protein vocab, then continued-trained. Body-transfer (the PLE can't transfer).
+- **Arm 4 — LoRA larger base, time-matched (Q3).** Frozen Gemma4-E4B + LoRA adapters + new
+  protein I/O (embedding, PLE, MLM head), bidirectional MLM, wall-clock-matched to arm 1.
 
 Questions: (Q1) protein-specialized vs general-LLM architecture at matched params; (Q2) whether
-human-language pretraining transfers to proteins (arm 2 vs arm 3, same architecture).
+human-language pretraining transfers (arm 2 vs arm 3, same arch); (Q3) at equal training *time*,
+small-from-scratch vs LoRA-adapt-a-larger-pretrained model (arm 1 vs arm 4).
 
 ## 2. Architectures and parameter matching
 ESMC arm reuses the authors' released model code (`evolutionaryscale/esm` v3.3.0), class
@@ -32,20 +36,22 @@ across all released sizes. We place the matched model on this curve.
 | ESMC 300M (released) | 960 | 30 | 15 | 64 | 0.333B | 0.333B |
 | ESMC 600M (released) | 1152 | 36 | 18 | 64 | 0.575B | 0.575B |
 | ESMC 6B (released) | 2560 | 80 | 40 | 64 | 6.352B | 6.352B |
-| **ESMC-arch (this work)** | **2176** | **68** | **34** | **64** | **3.908B** | **3.907B** |
-| Gemma4-E4B text (arms 2/3) | 2560 | 42 | 8 (GQA, 2 KV) | 256 | ~4.5B | ~3.85B |
+| **ESMC-arch (this work)** | **1728** | **54** | **27** | **64** | **1.939B** | **1.939B** |
+| Gemma4-E2B text (arms 2/3) | 1536 | 35 | 8 (GQA, 1 KV) | 256 | ~4.63B | ~1.877B |
 
 (64-token vocab → embedding is negligible, so total ≈ non-emb for the ESMC arm; matching is on
-non-embedding params. ESMC-arch is deeper/narrower than Gemma4-E4B by design — that contrast is
-part of Q1.)
+**body / non-embedding** params. ESMC-arch is deeper/narrower than Gemma4-E2B by design — that
+contrast is part of Q1. Q3's arm 4 uses the larger E4B as a LoRA base.)
 
-Gemma4-E4B text config (from `google/gemma-4-E4B` config.json): 42 layers, hidden 2560,
-intermediate 10240 (gated MLP), 8 attention heads, 2 KV heads (GQA), head_dim 256, RoPE,
-all-layer sliding-window attention (window 512), vocab 262144. We use the **text backbone only**
-(E4B is multimodal). Arms 2/3 replace the 262k-vocab embedding + LM head with the 64-token
-protein vocab + MLM head, and run attention **bidirectionally** (sliding window becomes symmetric
-±512). Arm 3 additionally loads pretrained weights and runs an LLM2Vec-style adaptation stage
-(causal→bidirectional is OOD for the weights; a short MLM phase recovers it).
+Gemma4-E2B text config (from `google/gemma-4-E2B` config.json): 35 layers, hidden 1536,
+intermediate 6144 (gated MLP), 8 attention heads, 1 KV head (MQA), head_dim 256, RoPE,
+sliding-window attention (window 512), vocab 262144. **Per-Layer Embeddings (PLE) make E2B's
+embeddings (~2.75B) larger than its body (1.877B)** — we use the **text backbone only** (E2B is
+multimodal) and match on the **body**. Arms 2/3 replace BOTH the token embedding and the PLE
+table with 64-token protein versions + an MLM head, and run attention **bidirectionally**
+(`config.is_causal=False`; sliding window becomes symmetric ±512). Arm 3 loads the pretrained
+body and re-inits all vocab-indexed embeddings (PLE included) → **body-transfer**, with a longer
+adaptation stage (causal→bidirectional + PLE re-init are both OOD for the weights).
 
 Implementation (`src/models_gemma.py`, validated): built on HF `transformers.Gemma4TextModel`
 (text backbone only). **Bidirectionality via `config.is_causal=False`** — transformers 5.11 has

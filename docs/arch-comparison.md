@@ -1,22 +1,37 @@
-# Experiment: ESMC arch vs Qwen3.5 arch vs pretrained-Qwen3.5 (proteins)
+# Experiment: ESMC arch vs Gemma 4 arch vs pretrained-Gemma4 (proteins)
 
-## Questions (this design answers two at once)
+History: base for the general-LLM arms moved Qwen3.5 → Gemma 4. Qwen3.5 was dropped because
+it is a Gated-DeltaNet linear/SSM hybrid (18 of 24 layers in the 2B), which cannot be cleanly
+bidirectionalized for MLM (the recurrent layers need a custom bidirectional-SSM, OOD for the
+pretrained weights). Gemma 4 does clean bidirectional MLM via `config.is_causal=False`.
+
+## Questions
 - **Q1 — architecture:** does a protein-specialized arch (ESMC) beat a general-LLM arch
-  (Qwen3.5) when both are trained from scratch on proteins, matched for parameters?
+  (Gemma 4) when both are trained from scratch on proteins, matched for parameters?
 - **Q2 — cross-modal transfer:** does *human-language* pretraining transfer to proteins?
-  (Qwen3.5 from-scratch vs the released pretrained checkpoint, same arch.)
+  (Gemma4 from-scratch vs the released pretrained checkpoint, same arch.)
+- **Q3 — compute allocation (time-matched):** at equal training *wall-clock*, does cheaply
+  LoRA-adapting a *larger* pretrained model beat training the small specialist from scratch?
 
-## Arms (matched on NON-embedding params — see scale note)
-1. **ESMC-arch / scratch** — the authors' released `esm.models.esmc.ESMC` class (not
-   reimplemented), instantiated at **d_model 2176 / 34 heads / 68 layers = 3.91B non-emb**
-   (their scaling rule: head_dim 64, d_model/n_layers=32). Already a bidirectional MLM encoder,
-   so no conversion — just our masking dataloader + its RegressionHead. Runs in the `protein-esm` env.
-2. **Gemma4-E4B-arch / scratch** — the released Gemma4 E4B (4B dense) config, randomly
-   initialized, protein vocab + MLM head, **bidirectional attention**. HF model class, random init.
-3. **Gemma4-E4B pretrained (converted)** — load the released E4B checkpoint, **convert to a
-   bidirectional MLM encoder** (LLM2Vec-style: drop the causal mask, swap embedding + add MLM
-   head for the protein vocab), then continue-train with MLM. The causal→bidirectional switch
-   is OOD for the weights but a short MLM adaptation recovers it (LLM2Vec precedent).
+## Arms — anchored at Gemma 4 E2B (~2B); Q1/Q2 matched on NON-embedding params
+1. **ESMC-arch / scratch** — the authors' `esm.models.esmc.ESMC` class (not reimplemented), at
+   **d_model 1728 / 27 heads / 54 layers = 1.94B** (their scaling rule: head_dim 64,
+   d_model/n_layers=32), matching Gemma4-E2B's **1.877B body**. Already a bidirectional MLM
+   encoder → no conversion; masking dataloader + its RegressionHead. Env `protein-esm`.
+2. **Gemma4-E2B-arch / scratch** — released Gemma4 E2B (2B) config, random init, protein vocab
+   + MLM head, **bidirectional** (`config.is_causal=False`). HF class. Env `ml`.
+3. **Gemma4-E2B pretrained (converted)** — load the released E2B backbone, convert to a
+   bidirectional MLM encoder, re-init token embedding AND Per-Layer-Embeddings (PLE) + add MLM
+   head for the protein vocab, then continue-train.
+   PLE caveat: E2B = 1.877B body + ~2.75B token/per-layer embeddings; the embeddings are
+   NLP-token-indexed and cannot transfer, so arm 3 is **body-transfer** (FPT-style) — keeps the
+   ~1.88B transformer body, re-learns all vocab-indexed embeddings. Budget a longer adaptation
+   (the body was trained expecting meaningful PLE).
+4. **LoRA-adapt larger base / time-matched (Q3)** — freeze a *larger* pretrained base (Gemma4-E4B,
+   4B), add LoRA on attn/MLP + train new protein I/O (embedding, PLE, MLM head) in full;
+   bidirectional MLM. Run **wall-clock-matched to arm 1** (measure both step times, equalize
+   seconds; LoRA doesn't cut the forward — forward time is the currency, so the big base runs
+   fewer steps). Essentially an FPT-with-adapters probe. Report vs both wall-clock and tokens-seen.
 
 Arms 2 and 3 share identical code; they differ ONLY in initialization → clean isolation of Q2.
 
@@ -90,13 +105,18 @@ equal protein-compute.**
 - LLM2Vec (BehnamGhader et al. 2024) — decoder→encoder conversion (for the MLM alternative).
 - ProGen2 / RITA / ProtGPT2 — causal protein LMs (precedent that arm-1-as-causal is viable).
 
-## Decisions (locked 2026-06-12)
-- **Base model:** Gemma 4 (clean attention-vs-attention contrast with ESMC; easy to implement).
-- **Scale:** Gemma4 **E4B (4B dense)** — closest dense to ESMC's 6B tier (no clean 6B exists).
-- **Objective:** **bidirectional MLM for all three arms** (15% masking).
-- Arm 3 = pretrained Gemma4-E4B converted to a bidirectional MLM encoder (LLM2Vec-style).
+## Decisions (locked 2026-06-12, updated for E2B anchor + Q3)
+- **Base model:** Gemma 4 (does clean bidirectional MLM; Qwen3.5 dropped for linear/SSM attention).
+- **Scale (Q1/Q2):** anchor **Gemma4 E2B (~2B)** — smallest released size, so all three arms incl.
+  pretrained transfer are real and cheap. Match: Gemma4-E2B body = **1.877B**; ESMC-arch =
+  **d1728/h27/L54 = 1.94B** (+3%, via their scaling rule). (Earlier E4B reasoning above is the
+  trail that led here; E2B supersedes it.)
+- **Objective:** **bidirectional MLM for all** (15% masking).
+- **Q3 arm:** LoRA-adapt a *larger* base (Gemma4-E4B 4B), wall-clock-matched to arm 1; FPT-style
+  (frozen base + adapters + new protein I/O). Reuses the same dataloader/eval/bidirectional path.
+- Arm 3 is **body-transfer** (PLE re-init) — see arm 3 note above.
 
 Still open / to decide at build time:
 - Tie vs untie embeddings (Gemma ties; ESMC unties).
-- Adaptation-stage budget for arm 3 before the matched comparison.
-- Optional Qwen3.5 linear-attention probe as a later add.
+- Arm-3 adaptation budget (longer, due to PLE re-init).
+- Q3: LoRA rank; which base size to LoRA (E2B vs E4B sweep); whether to also unfreeze a few layers.
