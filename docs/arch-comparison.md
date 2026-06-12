@@ -30,11 +30,30 @@ Qwen's causal-AR nature — that's the regime it was pretrained in.
 - Alternative: bidirectional MLM for all, converting Qwen via LLM2Vec-style bidirectional
   masked training. But arm 3's causal pretraining is then used out-of-distribution → muddier.
 
-### Scale
-Arm 3 needs a **released** Qwen3.5 size. Dense options: 0.8B / 2B / 4B. Recommend **0.8B**
-(cheapest, matches our ~600M prototype tier). Match arms 1–2 to its non-embedding param count.
-Note: Qwen's NLP vocab (~150K) embedding is huge; with the ~64-token protein vocab the
-embedding nearly vanishes, so **match on non-embedding params**, not total.
+### Base-model choice for the general-LLM arms (Qwen3.5 vs Gemma 4)
+- **Gemma 4 (recommended for a clean Q1):** conventional attention transformer (local/global
+  full attention interleave, QK-norm, RMSNorm, GQA). Close to ESMC → "protein arch vs general
+  LLM arch" is an attention-vs-attention contrast, and it's feasible to hand-implement.
+  Apache 2.0. Sizes: E2B (2B), E4B (4B), 26B-MoE-A3.8B, 31B dense (released Mar 2026).
+- **Qwen3.5:** Gated-DeltaNet *linear* hybrid attention (3:1 linear:full). Exotic and hard to
+  reimplement, and it conflates "ESMC vs general LLM" with "full vs linear attention." Use
+  only if the question is specifically whether the linear-attention frontier works for proteins.
+
+### Scale — note there is NO clean ~6B dense base model right now
+Closest dense pretrained checkpoints to ESMC-6B: ~4B (**Gemma4 E4B**, Qwen3.5 4B); next is ~9B+.
+So arm 3 cannot exactly match ESMC-6B with a dense base.
+- **Recommended anchor: Gemma4 E4B (4B dense)** — near ESMC's 6B tier, real weights, matchable.
+- If from-scratch compute is tight: drop to **E2B (2B)**.
+- Capacity-matched alternative: Gemma4 26B-MoE-A3.8B for arm 3 — but MoE-vs-dense muddies it.
+- Match arms 1–2 to the chosen base's **non-embedding** param count (the NLP vocab embedding is
+  huge and vanishes under the ~64-token protein vocab, so total-param matching is misleading).
+
+### Compute caveat (sets expectations)
+ESMC-6B used many GPUs × 6.3T tokens; we cannot match that from scratch on one Blackwell. This
+is a **controlled comparison at a fixed, sub-ESMC token budget** (e.g., tens of B tokens) — the
+*relative* differences between arms are the result, not absolute SOTA. This regime actually
+favors arm 3: a pretrained prior matters most when the protein-training budget is constrained,
+which is the realistic setting here.
 
 ### Qwen3.5 GDN implementation
 Reimplementing Gated-DeltaNet hybrid attention from scratch is a real lift. Don't — reuse the
@@ -64,7 +83,8 @@ equal protein-compute.**
 - ProGen2 / RITA / ProtGPT2 — causal protein LMs (precedent that arm-1-as-causal is viable).
 
 ## Open decisions (need sign-off)
-- Objective paradigm: causal-AR-for-all (recommended) vs bidirectional-MLM-for-all.
-- Scale: Qwen3.5-0.8B (recommended) vs 2B.
+- Base model for general-LLM arms: **Gemma 4** (recommended) vs Qwen3.5.
+- Scale: **Gemma4 E4B (4B)** (recommended) vs E2B (2B), given no clean 6B dense exists.
+- Objective paradigm: **causal-AR-for-all** (recommended) vs bidirectional-MLM-for-all.
 - A 4th arm? (ESMC-arch *bidirectional MLM*, its native setting) — tests "is ESMC's edge the
   architecture or the bidirectional objective?" Cheap add, strengthens interpretation.
