@@ -9,26 +9,30 @@
 ## Arms (matched on NON-embedding params — see scale note)
 1. **ESMC-arch / scratch** — ESMC block design (pre-LN, RoPE, SwiGLU, QK-norm, √n_layers
    residual scaling, head_dim 64, bias-free), protein vocab. We implement this ourselves.
-2. **Qwen3.5-arch / scratch** — a released Qwen3.5 *dense* config, randomly initialized,
-   protein vocab + head. Use the HF `transformers` Qwen3.5 model class (random init).
-3. **Qwen3.5 pretrained** — the released dense checkpoint, with embedding + LM head replaced
-   for the protein vocab, then continued-trained. `from_pretrained` + reinit I/O.
+2. **Gemma4-E4B-arch / scratch** — the released Gemma4 E4B (4B dense) config, randomly
+   initialized, protein vocab + MLM head, **bidirectional attention**. HF model class, random init.
+3. **Gemma4-E4B pretrained (converted)** — load the released E4B checkpoint, **convert to a
+   bidirectional MLM encoder** (LLM2Vec-style: drop the causal mask, swap embedding + add MLM
+   head for the protein vocab), then continue-train with MLM. The causal→bidirectional switch
+   is OOD for the weights but a short MLM adaptation recovers it (LLM2Vec precedent).
 
 Arms 2 and 3 share identical code; they differ ONLY in initialization → clean isolation of Q2.
 
 ## Critical decisions
 
-### (THE fork) Objective / attention paradigm
-Qwen3.5 is **causal-AR** with **Gated-DeltaNet hybrid** attention (linear blocks alternating
-3:1 with full attention). ESMC is **bidirectional MLM**. Arm 3 is only meaningful if we keep
-Qwen's causal-AR nature — that's the regime it was pretrained in.
-- **Recommended: train all three as causal-AR decoders.** Arm 1 then uses ESMC's
-  *architecture* run causally, NOT the released bidirectional-MLM model. Caveat: this
-  handicaps ESMC's design intent (bidirectional context is its point), but it's the only way
-  to keep all three comparable AND make Q2 valid. Precedent that causal protein LMs work:
-  ProGen2, RITA, ProtGPT2.
-- Alternative: bidirectional MLM for all, converting Qwen via LLM2Vec-style bidirectional
-  masked training. But arm 3's causal pretraining is then used out-of-distribution → muddier.
+### Objective / attention paradigm — LOCKED: bidirectional MLM for all
+All three arms train as **bidirectional MLM encoders** (15% masking), matching ESMC's native
+setting and how protein representation models are actually used. Benefits: contact prediction
+is a fair eval (all bidirectional), and ProteinGym scoring is the consistent ESM-style masked
+marginal across arms.
+- Arm 1 (ESMC-arch) and arm 2 (Gemma4-arch from scratch): bidirectional from init — just a
+  non-causal attention mask + MLM head.
+- Arm 3 (pretrained Gemma4): **LLM2Vec-style conversion** — Gemma4 was pretrained causally, so
+  enabling bidirectional attention is OOD for the weights; a short MLM adaptation phase recovers
+  and surpasses (LLM2Vec, BehnamGhader et al. 2024). Budget an explicit adaptation stage before
+  the matched-budget comparison.
+- Note: Gemma4's local/global sliding-window attention becomes symmetric (bidirectional) within
+  each window — keep the window pattern, drop the causal direction.
 
 ### Base-model choice for the general-LLM arms (Qwen3.5 vs Gemma 4)
 - **Gemma 4 (recommended for a clean Q1):** conventional attention transformer (local/global
@@ -82,9 +86,13 @@ equal protein-compute.**
 - LLM2Vec (BehnamGhader et al. 2024) — decoder→encoder conversion (for the MLM alternative).
 - ProGen2 / RITA / ProtGPT2 — causal protein LMs (precedent that arm-1-as-causal is viable).
 
-## Open decisions (need sign-off)
-- Base model for general-LLM arms: **Gemma 4** (recommended) vs Qwen3.5.
-- Scale: **Gemma4 E4B (4B)** (recommended) vs E2B (2B), given no clean 6B dense exists.
-- Objective paradigm: **causal-AR-for-all** (recommended) vs bidirectional-MLM-for-all.
-- A 4th arm? (ESMC-arch *bidirectional MLM*, its native setting) — tests "is ESMC's edge the
-  architecture or the bidirectional objective?" Cheap add, strengthens interpretation.
+## Decisions (locked 2026-06-12)
+- **Base model:** Gemma 4 (clean attention-vs-attention contrast with ESMC; easy to implement).
+- **Scale:** Gemma4 **E4B (4B dense)** — closest dense to ESMC's 6B tier (no clean 6B exists).
+- **Objective:** **bidirectional MLM for all three arms** (15% masking).
+- Arm 3 = pretrained Gemma4-E4B converted to a bidirectional MLM encoder (LLM2Vec-style).
+
+Still open / to decide at build time:
+- Tie vs untie embeddings (Gemma ties; ESMC unties).
+- Adaptation-stage budget for arm 3 before the matched comparison.
+- Optional Qwen3.5 linear-attention probe as a later add.
