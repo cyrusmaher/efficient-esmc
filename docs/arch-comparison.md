@@ -7,8 +7,10 @@
   (Qwen3.5 from-scratch vs the released pretrained checkpoint, same arch.)
 
 ## Arms (matched on NON-embedding params — see scale note)
-1. **ESMC-arch / scratch** — ESMC block design (pre-LN, RoPE, SwiGLU, QK-norm, √n_layers
-   residual scaling, head_dim 64, bias-free), protein vocab. We implement this ourselves.
+1. **ESMC-arch / scratch** — the authors' released `esm.models.esmc.ESMC` class (not
+   reimplemented), instantiated at **d_model 2176 / 34 heads / 68 layers = 3.91B non-emb**
+   (their scaling rule: head_dim 64, d_model/n_layers=32). Already a bidirectional MLM encoder,
+   so no conversion — just our masking dataloader + its RegressionHead. Runs in the `protein-esm` env.
 2. **Gemma4-E4B-arch / scratch** — the released Gemma4 E4B (4B dense) config, randomly
    initialized, protein vocab + MLM head, **bidirectional attention**. HF model class, random init.
 3. **Gemma4-E4B pretrained (converted)** — load the released E4B checkpoint, **convert to a
@@ -59,10 +61,12 @@ is a **controlled comparison at a fixed, sub-ESMC token budget** (e.g., tens of 
 favors arm 3: a pretrained prior matters most when the protein-training budget is constrained,
 which is the realistic setting here.
 
-### Qwen3.5 GDN implementation
-Reimplementing Gated-DeltaNet hybrid attention from scratch is a real lift. Don't — reuse the
-official HF model class for arms 2 (random init) and 3 (pretrained). Only ESMC's arch (standard
-blocks) is hand-written. Verify the HF class supports the chosen dense checkpoint.
+### Implementation: reuse, don't reimplement (both sides)
+- ESMC arm: import `esm.models.esmc.ESMC` (env `protein-esm`). Nothing hand-written.
+- Gemma arms: HF `transformers` Gemma4 model class (env `ml`) — random init (arm 2) /
+  `from_pretrained` (arm 3), with a non-causal attention mask + protein MLM head.
+(If we later add the Qwen3.5 linear-attention probe, likewise reuse its HF class — its
+Gated-DeltaNet attention is not worth reimplementing.)
 
 ### Embedding reinit (arm 3)
 Replace token embedding (NLP→protein vocab) and output head. Recipe: warmup-train the new I/O
