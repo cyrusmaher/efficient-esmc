@@ -280,12 +280,40 @@ class GemmaProteinMLM(nn.Module):
         This downloads ~8GB on first call. The config path is validated cheaply via
         `from_pretrained_config_only` for tests.
         """
+        import glob, os
+        import torch as _torch
+        from transformers import AutoConfig
+        from safetensors.torch import load_file
+        from huggingface_hub import snapshot_download
+
         self = cls.__new__(cls)
         nn.Module.__init__(self)
-        # Load the text backbone with its pretrained weights at the NLP vocab.
-        body = Gemma4TextModel.from_pretrained(repo, **hf_kwargs)
-        cfg = body.config
+        # The released Gemma4 checkpoints are MULTIMODAL: the text-backbone weights live under
+        # the "model.language_model." prefix. Gemma4TextModel.from_pretrained(repo) does NOT
+        # remap them, so it silently leaves the entire body newly-initialized (random) -> Arm 3
+        # would be identical to Arm 2 and Q2 would be meaningless. So we (1) build the text
+        # backbone with the BIDIRECTIONAL config (attention modules constructed correctly, the
+        # is_causal/attn-impl bug fixed) and (2) load the remapped text weights ourselves.
+        _auto = AutoConfig.from_pretrained(repo)
+        cfg = getattr(_auto, "text_config", _auto)
         _make_bidirectional(cfg, attn_impl=attn_impl)
+        body = Gemma4TextModel(cfg)  # NLP vocab; _init_io() swaps to the protein vocab below
+        snap = snapshot_download(repo, allow_patterns=["*.safetensors"])
+        full_sd = {}
+        for f in sorted(glob.glob(os.path.join(snap, "*.safetensors"))):
+            full_sd.update(load_file(f))
+        PREFIX = "model.language_model."
+        text_sd = {k[len(PREFIX):]: v for k, v in full_sd.items() if k.startswith(PREFIX)}
+        if not text_sd:
+            raise RuntimeError(f"no '{PREFIX}*' tensors found in {repo}; checkpoint layout changed")
+        missing, unexpected = body.load_state_dict(text_sd, strict=False)
+        # Guard against a silent all-random body (the exact bug this method exists to prevent):
+        real_missing = [m for m in missing if "rotary" not in m and "inv_freq" not in m]
+        assert not real_missing, (
+            f"pretrained body weights did not load from {repo}: {real_missing[:8]} "
+            f"(of {len(real_missing)}). Arm 3 would be random -> Q2 invalid.")
+        body = body.to(dtype=_torch.bfloat16)
+        cfg = body.config
         self.config = cfg
         self.vocab_size = PROTEIN_VOCAB_SIZE
         self.config.vocab_size = PROTEIN_VOCAB_SIZE
