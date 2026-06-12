@@ -80,12 +80,25 @@ def load_runs():
         metrics = _read_metrics(os.path.join(run_path, "metrics.jsonl"))
         # Downsample the curve so the payload stays light on long runs.
         stride = max(1, len(metrics) // 1500)
-        curve = [
-            [m.get("step"), m.get("loss")]
-            for m in metrics[::stride]
-            if isinstance(m.get("step"), (int, float)) and isinstance(m.get("loss"), (int, float))
-        ]
+        sampled = metrics[::stride]
+
+        def _ok(m, k):
+            return isinstance(m.get(k), (int, float))
+
+        curve = [[m.get("step"), m.get("loss")] for m in sampled if _ok(m, "step") and _ok(m, "loss")]
+        curve_tok = [[m.get("tokens"), m.get("loss")] for m in sampled if _ok(m, "tokens") and _ok(m, "loss")]
         latest = metrics[-1] if metrics else {}
+        losses = [m["loss"] for m in metrics if isinstance(m.get("loss"), (int, float))]
+        best_loss = min(losses) if losses else None
+
+        # Optional eval result written by src/eval_proteingym.py
+        spearman = None
+        try:
+            with open(os.path.join(run_path, "proteingym.json")) as f:
+                spearman = json.load(f).get("mean_spearman")
+        except (OSError, json.JSONDecodeError):
+            pass
+
         arm = meta.get("arm", "unknown")
         runs.append({
             "run_id": meta.get("run_id", run_id),
@@ -97,9 +110,16 @@ def load_runs():
             "color": ARM_COLORS.get(arm, DEFAULT_COLOR),
             "latest_step": latest.get("step"),
             "latest_loss": latest.get("loss"),
+            "best_loss": best_loss,
+            "final_tokens": latest.get("tokens"),
+            "final_wall_s": latest.get("wall_s"),
+            "spearman": spearman,
             "n_metrics": len(metrics),
             "curve": curve,
+            "curve_tok": curve_tok,
         })
+    # Stable order: group by arm (ARMS order), then by run_id.
+    runs.sort(key=lambda r: (ARMS.index(r["arm"]) if r["arm"] in ARMS else 99, r["run_id"]))
     return runs
 
 
@@ -330,6 +350,12 @@ PAGE = r"""<!DOCTYPE html>
   code { background:#0c0e12; padding:.1em .35em; border-radius:4px; font-size:.85em; }
   .muted { color: var(--mut); }
   #chartwrap { position: relative; height: 340px; }
+  .xbtn { background:#222732; color:#9aa3b2; border:1px solid var(--line); padding:.12em .6em;
+          font-size:.8em; cursor:pointer; }
+  .xbtn:first-child { border-radius:5px 0 0 5px; }
+  .xbtn:last-child { border-radius:0 5px 5px 0; border-left:none; }
+  .xbtn.on { background:#1e3050; color:#7fb6ff; }
+  .best { color:#7fb6ff; font-weight:600; }
 </style></head>
 <body>
   <h1>protein-LM &middot; research dashboard</h1>
@@ -340,10 +366,26 @@ PAGE = r"""<!DOCTYPE html>
 
   <div class="grid" style="margin-top:1.4em;">
     <div class="card full">
-      <h2 style="margin-top:.2em;">Training runs &mdash; loss vs step</h2>
+      <h2 style="margin-top:.2em;">Training runs &mdash; loss
+        <span class="muted" style="font-weight:400;font-size:.7em;">vs</span>
+        <span id="xtoggle">
+          <button class="xbtn on" data-x="step">step</button><button class="xbtn" data-x="tokens">tokens</button>
+        </span></h2>
       <div id="chartwrap"><canvas id="chart"></canvas></div>
       <div id="noruns" class="empty" style="display:none;">No runs yet. Drop
         <code>runs/&lt;run_id&gt;/meta.json</code> + <code>metrics.jsonl</code> to populate.</div>
+    </div>
+
+    <div class="card full">
+      <h2 style="margin-top:.2em;">Run comparison</h2>
+      <table id="cmp-tbl"><thead><tr>
+        <th>arm</th><th>run</th><th class="num">params</th><th class="num">step</th>
+        <th class="num">tokens</th><th class="num">best loss</th><th class="num">final loss</th>
+        <th class="num">ProteinGym &rho;</th>
+      </tr></thead><tbody></tbody></table>
+      <div class="sub" style="margin-top:.6em;">A <em>fair</em> comparison needs matched params + equal
+        token budget &mdash; current smoke runs differ in size, so treat this as a wiring check, not a result.
+        Toggle the chart to <em>tokens</em> for a fairer x-axis across differing batch sizes.</div>
     </div>
 
     <div class="card full">
@@ -396,9 +438,38 @@ function fmtParams(n){
   return ""+n;
 }
 function fmtLoss(x){ return (x==null) ? "-" : Number(x).toFixed(4); }
+function fmtTok(n){
+  if (n == null) return "-";
+  if (n >= 1e9) return (n/1e9).toFixed(2)+"B";
+  if (n >= 1e6) return (n/1e6).toFixed(1)+"M";
+  if (n >= 1e3) return (n/1e3).toFixed(1)+"K";
+  return ""+n;
+}
+function fmtRho(x){ return (x==null) ? "<span class='muted'>—</span>" : Number(x).toFixed(3); }
+
+let lastRuns = [];
+let xmode = "step";  // "step" | "tokens"
 
 function render(d){
   document.getElementById("now").textContent = d.now;
+  lastRuns = d.runs || [];
+
+  // Comparison table (head-to-head, decisive numbers)
+  let cb = document.querySelector("#cmp-tbl tbody");
+  if (!lastRuns.length){
+    cb.innerHTML = `<tr><td colspan="8" class="empty">No runs yet.</td></tr>`;
+  } else {
+    cb.innerHTML = lastRuns.map(r => `<tr>
+      <td><span class="dot" style="background:${r.color}"></span>${r.arm}</td>
+      <td>${r.run_id}</td>
+      <td class="num">${fmtParams(r.n_params)}</td>
+      <td class="num">${r.latest_step==null?"-":r.latest_step}</td>
+      <td class="num">${fmtTok(r.final_tokens)}</td>
+      <td class="num best">${fmtLoss(r.best_loss)}</td>
+      <td class="num">${fmtLoss(r.latest_loss)}</td>
+      <td class="num">${fmtRho(r.spearman)}</td>
+    </tr>`).join("");
+  }
 
   // GPU
   let g = "";
@@ -465,13 +536,19 @@ function render(d){
   }
 
   // Chart
-  const datasets = d.runs.filter(r => r.curve.length).map(r => ({
-    label: r.run_id,
-    data: r.curve.map(p => ({x: p[0], y: p[1]})),
-    borderColor: r.color,
-    backgroundColor: r.color,
-    borderWidth: 2, pointRadius: 0, tension: .15,
-  }));
+  drawChart();
+}
+
+function drawChart(){
+  const useTok = xmode === "tokens";
+  const datasets = lastRuns
+    .filter(r => (useTok ? r.curve_tok : r.curve).length)
+    .map(r => ({
+      label: r.run_id,
+      data: (useTok ? r.curve_tok : r.curve).map(p => ({x: p[0], y: p[1]})),
+      borderColor: r.color, backgroundColor: r.color,
+      borderWidth: 2, pointRadius: 0, tension: .15,
+    }));
   document.getElementById("noruns").style.display = datasets.length ? "none" : "block";
   if (!chart){
     chart = new Chart(document.getElementById("chart"), {
@@ -480,7 +557,7 @@ function render(d){
       options: {
         animation: false, maintainAspectRatio: false,
         scales: {
-          x: { type:"linear", title:{display:true,text:"step",color:"#9aa3b2"},
+          x: { type:"linear", title:{display:true,text:xmode,color:"#9aa3b2"},
                ticks:{color:"#9aa3b2"}, grid:{color:"#23272f"} },
           y: { title:{display:true,text:"loss",color:"#9aa3b2"},
                ticks:{color:"#9aa3b2"}, grid:{color:"#23272f"} }
@@ -490,9 +567,19 @@ function render(d){
     });
   } else {
     chart.data.datasets = datasets;
+    chart.options.scales.x.title.text = xmode;
     chart.update();
   }
 }
+
+// x-axis toggle (step vs tokens)
+document.addEventListener("click", (e) => {
+  const b = e.target.closest(".xbtn");
+  if (!b) return;
+  xmode = b.dataset.x;
+  document.querySelectorAll(".xbtn").forEach(x => x.classList.toggle("on", x === b));
+  drawChart();
+});
 
 async function tick(){
   try {
