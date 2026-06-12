@@ -1,54 +1,68 @@
-"""Minimal, model-agnostic MLM training loop (nanoGPT-style) for the protein-LM arms.
+"""Minimal, arm-agnostic MLM training loop (nanoGPT-style) for the protein-LM arms.
 
-Smoke test target: ESMC-arch small config (d_model=512, n_heads=8, n_layers=16, ~50M params,
-the muP proxy size). Runs alongside another GPU job at small batch / modest memory.
+One loop trains any arm via the `--arm` flag and the `build_model` factory in `models.py`:
+  - "esmc"             (env protein-esm)  -- ESM Cambrian encoder.
+  - "gemma-scratch"    (env ml)           -- Gemma4-E4B arch, random init, bidirectional MLM.
+  - "gemma-pretrained" (env ml)           -- Gemma4-E4B pretrained backbone, converted (LLM2Vec).
 
-Model contract (model-agnostic): a callable taking (input_ids, attention_mask) and returning
-logits of shape (B, T, vocab). ESMC is wrapped (see ESMCWrapper) because its forward signature
-is `model(sequence_tokens, sequence_id=...).sequence_logits`.
+The factory returns (model, forward_fn, meta); forward_fn(batch) -> logits (B, T, vocab).
+
+Run logs (the dashboard depends on this exact format) are written to `runs/<run_id>/`:
+  - meta.json     : {"run_id","arm","model","n_params","config":{...},"data","status","start_unix"}
+  - metrics.jsonl : one JSON line per logged step {"step","loss","lr","tokens","wall_s"}
 
 Run from repo root:
-    /home/cyrus/miniconda3/envs/protein-esm/bin/python src/train.py
+    # Gemma arms (ml env):
+    /home/cyrus/miniconda3/envs/ml/bin/python src/train.py --arm gemma-scratch --size smoke
+    # ESMC arm (protein-esm env):
+    /home/cyrus/miniconda3/envs/protein-esm/bin/python src/train.py --arm esmc --size smoke
 """
 from __future__ import annotations
-import argparse, math, os, sys, time
+import argparse, json, math, os, sys, time
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
 
-# data.py lives in src/; make it importable whether run from repo root or src/.
+# Make src/ importable whether run from repo root or src/.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from data import MLMConfig, make_loader, VOCAB, PAD  # noqa: E402
+from data import MLMConfig, make_loader, VOCAB  # noqa: E402
+from models import build_model  # noqa: E402
 
-V = len(VOCAB)  # 33 real tokens; ESMC logits are width-64 (padded), cross-entropy ignores >=33.
+V = len(VOCAB)  # 33 real tokens; model logits are width-64 (padded), cross-entropy ignores >=33.
+
+# runs/ lives at repo root (one level up from src/); gitignored.
+RUNS_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runs")
 
 
 # --------------------------------------------------------------------------------------
-# Model-agnostic wrapper: forward(input_ids, attention_mask) -> logits (B, T, vocab)
+# Run logging (shared format consumed by the dashboard)
 # --------------------------------------------------------------------------------------
-class ESMCWrapper(nn.Module):
-    """Adapts esm.models.esmc.ESMC to the (input_ids, attention_mask) -> logits contract.
+class RunLogger:
+    """Writes runs/<run_id>/meta.json (+ live status) and metrics.jsonl (one line per log step)."""
 
-    ESMC uses `sequence_id` (a boolean mask, True = real token) in place of an attention mask,
-    and returns an ESMCOutput whose `.sequence_logits` is (B, T, 64)."""
+    def __init__(self, run_id: str, meta: dict):
+        self.run_id = run_id
+        self.dir = os.path.join(RUNS_DIR, run_id)
+        os.makedirs(self.dir, exist_ok=True)
+        self.meta_path = os.path.join(self.dir, "meta.json")
+        self.metrics_path = os.path.join(self.dir, "metrics.jsonl")
+        self.meta = meta
+        self._write_meta()
+        # Truncate any stale metrics file for this (fresh) run id.
+        open(self.metrics_path, "w").close()
 
-    def __init__(self, d_model: int, n_heads: int, n_layers: int, use_flash_attn: bool = False):
-        super().__init__()
-        from esm.models.esmc import ESMC
-        from esm.tokenization import EsmSequenceTokenizer
-        self.net = ESMC(d_model, n_heads, n_layers, EsmSequenceTokenizer(),
-                        use_flash_attn=use_flash_attn)
+    def _write_meta(self):
+        with open(self.meta_path, "w") as f:
+            json.dump(self.meta, f, indent=2)
 
-    def forward(self, input_ids, attention_mask):
-        return self.net(sequence_tokens=input_ids, sequence_id=attention_mask).sequence_logits
+    def set_status(self, status: str):
+        self.meta["status"] = status
+        self._write_meta()
 
-
-def build_model(name: str, cfg) -> nn.Module:
-    if name == "esmc":
-        return ESMCWrapper(cfg.d_model, cfg.n_heads, cfg.n_layers,
-                           use_flash_attn=cfg.use_flash_attn)
-    raise ValueError(f"unknown model '{name}'")
+    def log(self, step: int, loss: float, lr: float, tokens: int, wall_s: float):
+        rec = {"step": step, "loss": loss, "lr": lr, "tokens": tokens, "wall_s": wall_s}
+        with open(self.metrics_path, "a") as f:
+            f.write(json.dumps(rec) + "\n")
 
 
 # --------------------------------------------------------------------------------------
@@ -64,12 +78,10 @@ def lr_at(step: int, peak_lr: float, warmup: int, total: int, min_frac: float = 
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--model", default="esmc")
+    p.add_argument("--arm", default="gemma-scratch",
+                   choices=["esmc", "gemma-scratch", "gemma-pretrained"])
+    p.add_argument("--size", default="smoke", choices=["smoke", "full"])
     p.add_argument("--data", default="/home/cyrus/data/protein/uniref/uniref50.fasta.gz")
-    p.add_argument("--d_model", type=int, default=512)
-    p.add_argument("--n_heads", type=int, default=8)
-    p.add_argument("--n_layers", type=int, default=16)
-    p.add_argument("--use_flash_attn", action="store_true")  # default False (not installed)
     p.add_argument("--batch_size", type=int, default=16)
     p.add_argument("--max_len", type=int, default=512)
     p.add_argument("--mask_rate", type=float, default=0.15)
@@ -87,12 +99,37 @@ def main():
     assert torch.cuda.is_available(), "CUDA required for this smoke test"
     device = "cuda"
 
-    model = build_model(cfg.model, cfg).to(device)
-    n_params = sum(p.numel() for p in model.parameters())
-    print(f"[setup] model={cfg.model} d_model={cfg.d_model} heads={cfg.n_heads} "
-          f"layers={cfg.n_layers} params={n_params/1e6:.1f}M flash={cfg.use_flash_attn}")
+    # --- build model via the factory ---
+    model, forward_fn, model_meta = build_model(cfg.arm, cfg.size, device)
+    n_params = model_meta["n_params"]
+    print(f"[setup] arm={cfg.arm} size={cfg.size} model={model_meta.get('model')} "
+          f"params={n_params/1e6:.1f}M")
 
-    # AdamW per METHODS.md planned optimization (beta2=0.95).
+    # --- run logging setup ---
+    run_id = f"{cfg.arm}-{int(time.time())}"
+    # config fields = the model's config (minus arm/size/n_params/model) + run hyperparams.
+    config_fields = {k: v for k, v in model_meta.items()
+                     if k not in ("arm", "size", "n_params", "model")}
+    config_fields.update({
+        "size": cfg.size, "batch_size": cfg.batch_size, "max_len": cfg.max_len,
+        "mask_rate": cfg.mask_rate, "steps": cfg.steps, "warmup": cfg.warmup,
+        "lr": cfg.lr, "weight_decay": cfg.weight_decay, "grad_clip": cfg.grad_clip,
+        "seed": cfg.seed,
+    })
+    meta = {
+        "run_id": run_id,
+        "arm": cfg.arm,
+        "model": model_meta.get("model"),
+        "n_params": n_params,
+        "config": config_fields,
+        "data": cfg.data,
+        "status": "running",
+        "start_unix": int(time.time()),
+    }
+    logger = RunLogger(run_id, meta)
+    print(f"[setup] run_id={run_id} log_dir={logger.dir}")
+
+    # AdamW per METHODS.md optimization (beta2=0.95).
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, betas=(0.9, 0.95),
                             weight_decay=cfg.weight_decay)
 
@@ -107,39 +144,49 @@ def main():
     it = iter(loader)
     t0 = time.time()
     losses = []
-    for step in range(cfg.steps):
-        try:
-            batch = next(it)
-        except StopIteration:
-            it = iter(loader)
-            batch = next(it)
-        input_ids = batch["input_ids"].to(device, non_blocking=True)
-        labels = batch["labels"].to(device, non_blocking=True)
-        attn = batch["attention_mask"].to(device, non_blocking=True)
+    tokens_seen = 0
+    try:
+        for step in range(cfg.steps):
+            try:
+                batch = next(it)
+            except StopIteration:
+                it = iter(loader)
+                batch = next(it)
+            batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()
+                     if isinstance(v, torch.Tensor)}
+            labels = batch["labels"]
+            tokens_seen += int(batch["attention_mask"].sum().item())
 
-        lr = lr_at(step, cfg.lr, cfg.warmup, cfg.steps)
-        for g in opt.param_groups:
-            g["lr"] = lr
+            lr = lr_at(step, cfg.lr, cfg.warmup, cfg.steps)
+            for g in opt.param_groups:
+                g["lr"] = lr
 
-        with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-            logits = model(input_ids, attn)          # (B, T, 64)
-            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)),
-                                   labels.reshape(-1), ignore_index=-100)
+            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                logits = forward_fn(batch)                # (B, T, vocab)
+                loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)),
+                                       labels.reshape(-1), ignore_index=-100)
 
-        opt.zero_grad(set_to_none=True)
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-        opt.step()
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            opt.step()
 
-        losses.append(loss.item())
-        if step % cfg.log_every == 0 or step == cfg.steps - 1:
-            mem = torch.cuda.max_memory_allocated() / 1e9
-            avg = sum(losses[-cfg.log_every:]) / len(losses[-cfg.log_every:])
-            print(f"[step {step:4d}] loss={loss.item():.4f} avg={avg:.4f} lr={lr:.2e} "
-                  f"mem={mem:.1f}GB t={time.time()-t0:.0f}s")
+            losses.append(loss.item())
+            if step % cfg.log_every == 0 or step == cfg.steps - 1:
+                wall_s = time.time() - t0
+                logger.log(step, loss.item(), lr, tokens_seen, wall_s)
+                mem = torch.cuda.max_memory_allocated() / 1e9
+                avg = sum(losses[-cfg.log_every:]) / len(losses[-cfg.log_every:])
+                print(f"[step {step:4d}] loss={loss.item():.4f} avg={avg:.4f} lr={lr:.2e} "
+                      f"tok={tokens_seen} mem={mem:.1f}GB t={wall_s:.0f}s")
+    except Exception:
+        logger.set_status("failed")
+        raise
 
+    logger.set_status("done")
     print(f"[done] first_loss={losses[0]:.4f} last_loss={losses[-1]:.4f} "
-          f"baseline=ln(20)={math.log(20):.3f}  -> {'DECREASED' if losses[-1] < losses[0] else 'NO DROP'}")
+          f"baseline=ln(20)={math.log(20):.3f}  "
+          f"-> {'DECREASED' if losses[-1] < losses[0] else 'NO DROP'}")
 
 
 if __name__ == "__main__":
