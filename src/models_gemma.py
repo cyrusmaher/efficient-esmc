@@ -312,7 +312,9 @@ class GemmaProteinMLM(nn.Module):
         assert not real_missing, (
             f"pretrained body weights did not load from {repo}: {real_missing[:8]} "
             f"(of {len(real_missing)}). Arm 3 would be random -> Q2 invalid.")
-        body = body.to(dtype=_torch.bfloat16)
+        # Keep fp32 master weights (consistent with the from-scratch arms 1/2); train.py's
+        # bf16 autocast handles the low-precision matmuls. Hand-casting to bf16 here made
+        # arm 3 inconsistent AND broke no-autocast forwards (e.g. eval) with a dtype mismatch.
         cfg = body.config
         self.config = cfg
         self.vocab_size = PROTEIN_VOCAB_SIZE
