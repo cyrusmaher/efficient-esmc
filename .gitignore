@@ -1,0 +1,21 @@
+# data & artifacts (live in ~/data/protein, never in repo)
+data/
+*.fasta
+*.fasta.gz
+*.dmnd
+*.dmp
+*.tar.gz
+
+# checkpoints / logs
+checkpoints/
+*.pt
+*.safetensors
+wandb/
+runs/
+*.log
+
+# python
+__pycache__/
+*.pyc
+.venv/
+.ipynb_checkpoints/
