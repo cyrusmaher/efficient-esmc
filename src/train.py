@@ -2,8 +2,8 @@
 
 One loop trains any arm via the `--arm` flag and the `build_model` factory in `models.py`:
   - "esmc"             (env protein-esm)  -- ESM Cambrian encoder.
-  - "gemma-scratch"    (env ml)           -- Gemma4-E4B arch, random init, bidirectional MLM.
-  - "gemma-pretrained" (env ml)           -- Gemma4-E4B pretrained backbone, converted (LLM2Vec).
+  - "gemma-scratch"    (env ml)           -- Gemma4-E2B arch, random init, bidirectional MLM.
+  - "gemma-pretrained" (env ml)           -- Gemma4-E2B pretrained backbone, converted (LLM2Vec).
 
 The factory returns (model, forward_fn, meta); forward_fn(batch) -> logits (B, T, vocab).
 
@@ -13,9 +13,9 @@ Run logs (the dashboard depends on this exact format) are written to `runs/<run_
 
 Run from repo root:
     # Gemma arms (ml env):
-    /home/cyrus/miniconda3/envs/ml/bin/python src/train.py --arm gemma-scratch --size smoke
+    /home/cyrus/miniconda3/envs/ml/bin/python src/train.py --arm gemma-scratch --size matched-small
     # ESMC arm (protein-esm env):
-    /home/cyrus/miniconda3/envs/protein-esm/bin/python src/train.py --arm esmc --size smoke
+    /home/cyrus/miniconda3/envs/protein-esm/bin/python src/train.py --arm esmc --size matched-small
 """
 from __future__ import annotations
 import argparse, json, math, os, sys, time
@@ -80,7 +80,8 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--arm", default="gemma-scratch",
                    choices=["esmc", "gemma-scratch", "gemma-pretrained"])
-    p.add_argument("--size", default="smoke", choices=["smoke", "full"])
+    p.add_argument("--size", default="matched-small",
+                   choices=["matched-small", "matched-e2b"])
     p.add_argument("--data", default="/home/cyrus/data/protein/uniref/uniref50.fasta.gz")
     p.add_argument("--batch_size", type=int, default=16)
     p.add_argument("--max_len", type=int, default=512)
@@ -93,6 +94,10 @@ def main():
     p.add_argument("--num_workers", type=int, default=6)
     p.add_argument("--log_every", type=int, default=25)
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--eval", action="store_true",
+                   help="after training, run ProteinGym (wt-marginal, 20 assays) on the final "
+                        "in-memory model and write runs/<run_id>/proteingym.json. Optional + "
+                        "non-fatal: failures are logged, not raised.")
     cfg = p.parse_args()
 
     torch.manual_seed(cfg.seed)
@@ -187,6 +192,31 @@ def main():
     print(f"[done] first_loss={losses[0]:.4f} last_loss={losses[-1]:.4f} "
           f"baseline=ln(20)={math.log(20):.3f}  "
           f"-> {'DECREASED' if losses[-1] < losses[0] else 'NO DROP'}")
+
+    # --- optional ProteinGym eval on the final in-memory model (per-env; no checkpoint
+    # round-trip). Non-fatal: any failure is logged and swallowed so the run still completes. ---
+    if cfg.eval:
+        try:
+            from eval_proteingym import evaluate_proteingym  # noqa: E402
+            model.eval()
+
+            # Both arms' training forward_fn takes a batch dict; eval wants (ids, attn).
+            @torch.no_grad()
+            def eval_forward(input_ids, attention_mask):
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    return forward_fn({"input_ids": input_ids,
+                                       "attention_mask": attention_mask})
+
+            print(f"[eval] running ProteinGym (wt-marginal, 20 assays) -> "
+                  f"runs/{run_id}/proteingym.json")
+            summary = evaluate_proteingym(eval_forward, n_assays=20, mode="wt",
+                                          device=device, run_id=run_id, verbose=True)
+            print(f"[eval] mean Spearman={summary['mean_spearman']:+.4f} "
+                  f"over {summary['n_scored']}/{summary['n_assays']} assays")
+        except Exception as e:
+            import traceback
+            print(f"[eval] FAILED (non-fatal): {type(e).__name__}: {e}")
+            traceback.print_exc()
 
 
 if __name__ == "__main__":
