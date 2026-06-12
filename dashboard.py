@@ -585,12 +585,14 @@ function smoothCurve(pts){  // centered moving average, window ~4% of points (mi
 function drawChart(){
   const useTok = xmode === "tokens";
   const xtype = (xscale === "log") ? "logarithmic" : "linear";
+  let ymin = Infinity, ymax = -Infinity;
   const datasets = lastRuns
     .filter(r => (useTok ? r.curve_tok : r.curve).length)
     .map(r => {
       const raw = (useTok ? r.curve_tok : r.curve);
       let pts = smooth ? smoothCurve(raw) : raw.map(p => ({x: p[0], y: p[1]}));
-      if (xtype === "logarithmic") pts = pts.filter(p => p.x > 0);  // log axis can't show x=0
+      for (const p of pts){ if (p.y < ymin) ymin = p.y; if (p.y > ymax) ymax = p.y; }  // y-range from ALL points
+      if (xtype === "logarithmic") pts = pts.filter(p => p.x > 0);  // log can't plot x=0 (step 0)
       return {
         label: r.run_id, data: pts,
         borderColor: r.color, backgroundColor: r.color,
@@ -598,6 +600,11 @@ function drawChart(){
       };
     });
   document.getElementById("noruns").style.display = datasets.length ? "none" : "block";
+  // Pin y to the full data range (computed BEFORE the log x>0 filter) so toggling step/tokens
+  // or linear/log never rescales the loss axis just because a point dropped off the x-axis.
+  const pad = (isFinite(ymax - ymin) && ymax > ymin) ? (ymax - ymin) * 0.05 : 0.1;
+  const ylo = isFinite(ymin) ? ymin - pad : undefined;
+  const yhi = isFinite(ymax) ? ymax + pad : undefined;
   if (!chart){
     chart = new Chart(document.getElementById("chart"), {
       type: "line",
@@ -607,7 +614,8 @@ function drawChart(){
         scales: {
           x: { type: xtype, title:{display:true,text:xmode,color:"#9aa3b2"},
                ticks:{color:"#9aa3b2"}, grid:{color:"#23272f"} },
-          y: { type:"linear", title:{display:true,text:"loss (nats)",color:"#9aa3b2"},
+          y: { type:"linear", min: ylo, max: yhi,
+               title:{display:true,text:"loss (nats)",color:"#9aa3b2"},
                ticks:{color:"#9aa3b2"}, grid:{color:"#23272f"} }
         },
         plugins: { legend: { labels: { color:"#e6e8ee" } } }
@@ -617,6 +625,8 @@ function drawChart(){
     chart.data.datasets = datasets;
     chart.options.scales.x.title.text = xmode;
     chart.options.scales.x.type = xtype;
+    chart.options.scales.y.min = ylo;
+    chart.options.scales.y.max = yhi;
     chart.update();
   }
 }
