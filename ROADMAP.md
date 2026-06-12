@@ -50,6 +50,22 @@ all trained on the same ~6.3T tokens (4.2M batch × 1.5M steps), 2-stage data cu
    per residue without more tokens — exactly what a data-limited regime wants. Cheap.
 8. **Throughput: unpadding + sequence packing** (ModernBERT-style) for high length-variance
    protein batches → more unique passes per FLOP, funds #2.
+9. **Unaligned-homolog cross-attention LM (PoET-style + DeepSeek-efficient) (NEW)** — fix slow
+   single-sequence MLM by **concatenating K≈8–16 retrieved, unaligned homologs** into one
+   query-first sequence-of-sequences and letting cross-attention learn the soft correspondence
+   (no MSA). Bidirectional MLM: mask 15% of the query (+ light 5% context denoising), predict
+   conditioned on the homologs. Made tractable by DeepSeek-style efficient long-context attention:
+   **two-axis decoupled RoPE** (within-block sequential + **order-invariant** inter-block) and a
+   **tiered attention** — full within-block + **DSA learned-top-k** cross-block (MLA on the cross
+   tier, off the critical path). UniRef-cluster homologs for training (free, precomputed),
+   MMseqs2/dense retrieval at inference. Grounded in PoET (arXiv:2306.06156), E1
+   (biorxiv 2025.11.12.688125), RAG-ESM (biorxiv 2025.04.02.646805), ProtMamba
+   (biorxiv 2024.05.24.595730), DeepSeek MLA (arXiv:2405.04434) and DSA (arXiv:2512.02556).
+   The bet is **sample efficiency** (~K× tokens but ~1.4K× attn-FLOPs/example): win iff it beats a
+   **matched-FLOPs ESMC control** on query-MLM loss + ProteinGym. Run as a **separate study** from
+   Q1/Q2 (changes the *input regime*, not the arch); make-or-break metric is the homolog-ablation
+   delta. Subsumes/expands the "homolog-set conditioning (PoET-style)" sub-bullet of #4. Full
+   design: `docs/homolog-attention-design.md`.
 
 ## Experiment harness
 - Minimal protein-MLM on nanoGPT (~/projects/nanoGPT). Reuse ESMC tokenizer
