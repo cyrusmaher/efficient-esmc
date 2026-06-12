@@ -379,6 +379,14 @@ PAGE = r"""<!DOCTYPE html>
         <span class="muted" style="font-weight:400;font-size:.7em;">vs</span>
         <span id="xtoggle">
           <button class="xbtn on" data-x="step">step</button><button class="xbtn" data-x="tokens">tokens</button>
+        </span>
+        <span class="muted" style="font-weight:400;font-size:.7em;">&nbsp; y</span>
+        <span id="ytoggle">
+          <button class="xbtn on" data-y="linear">linear</button><button class="xbtn" data-y="log">log</button>
+        </span>
+        <span class="muted" style="font-weight:400;font-size:.7em;">&nbsp; smooth</span>
+        <span id="stoggle">
+          <button class="xbtn on" data-s="on">on</button><button class="xbtn" data-s="off">off</button>
         </span></h2>
       <div id="chartwrap"><canvas id="chart"></canvas></div>
       <div id="noruns" class="empty" style="display:none;">No runs yet. Drop
@@ -457,7 +465,9 @@ function fmtTok(n){
 function fmtRho(x){ return (x==null) ? "<span class='muted'>—</span>" : Number(x).toFixed(3); }
 
 let lastRuns = [];
-let xmode = "step";  // "step" | "tokens"
+let xmode = "step";   // "step" | "tokens"
+let ymode = "linear"; // "linear" | "log"
+let smooth = true;    // EMA-smooth the loss so the slow descent shows through per-step noise
 
 function render(d){
   document.getElementById("now").textContent = d.now;
@@ -548,17 +558,25 @@ function render(d){
   drawChart();
 }
 
+function ema(pts, a){  // exponential moving average over [step,loss] pairs
+  let s = null;
+  return pts.map(p => { s = (s == null) ? p[1] : a*p[1] + (1-a)*s; return {x: p[0], y: s}; });
+}
 function drawChart(){
   const useTok = xmode === "tokens";
   const datasets = lastRuns
     .filter(r => (useTok ? r.curve_tok : r.curve).length)
-    .map(r => ({
-      label: r.run_id,
-      data: (useTok ? r.curve_tok : r.curve).map(p => ({x: p[0], y: p[1]})),
-      borderColor: r.color, backgroundColor: r.color,
-      borderWidth: 2, pointRadius: 0, tension: .15,
-    }));
+    .map(r => {
+      const raw = (useTok ? r.curve_tok : r.curve);
+      return {
+        label: r.run_id,
+        data: smooth ? ema(raw, 0.1) : raw.map(p => ({x: p[0], y: p[1]})),
+        borderColor: r.color, backgroundColor: r.color,
+        borderWidth: 2, pointRadius: 0, tension: .15,
+      };
+    });
   document.getElementById("noruns").style.display = datasets.length ? "none" : "block";
+  const ytype = (ymode === "log") ? "logarithmic" : "linear";
   if (!chart){
     chart = new Chart(document.getElementById("chart"), {
       type: "line",
@@ -568,7 +586,7 @@ function drawChart(){
         scales: {
           x: { type:"linear", title:{display:true,text:xmode,color:"#9aa3b2"},
                ticks:{color:"#9aa3b2"}, grid:{color:"#23272f"} },
-          y: { title:{display:true,text:"loss",color:"#9aa3b2"},
+          y: { type: ytype, title:{display:true,text:"loss (nats)",color:"#9aa3b2"},
                ticks:{color:"#9aa3b2"}, grid:{color:"#23272f"} }
         },
         plugins: { legend: { labels: { color:"#e6e8ee" } } }
@@ -577,16 +595,21 @@ function drawChart(){
   } else {
     chart.data.datasets = datasets;
     chart.options.scales.x.title.text = xmode;
+    chart.options.scales.y.type = ytype;
     chart.update();
   }
 }
 
-// x-axis toggle (step vs tokens)
+// chart toggles: x-axis (step/tokens), y-axis (linear/log), smoothing (on/off)
 document.addEventListener("click", (e) => {
   const b = e.target.closest(".xbtn");
   if (!b) return;
-  xmode = b.dataset.x;
-  document.querySelectorAll(".xbtn").forEach(x => x.classList.toggle("on", x === b));
+  if (b.dataset.x !== undefined) xmode = b.dataset.x;
+  else if (b.dataset.y !== undefined) ymode = b.dataset.y;
+  else if (b.dataset.s !== undefined) smooth = (b.dataset.s === "on");
+  else return;
+  // toggle the 'on' class only within this button's own group
+  b.parentElement.querySelectorAll(".xbtn").forEach(x => x.classList.toggle("on", x === b));
   drawChart();
 });
 
