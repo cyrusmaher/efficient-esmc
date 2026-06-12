@@ -5,10 +5,14 @@ Extension hooks (TODO, see ROADMAP): cluster-level / n_eff sampling, homolog-set
 (precomputed UR50->UR90 adjacency), lineage tags for species conditioning, codon vocab.
 """
 from __future__ import annotations
-import gzip, random, re
+import gzip, os, random, re
 from dataclasses import dataclass
 import torch
 from torch.utils.data import IterableDataset, DataLoader
+
+# Gate expensive (per-call / per-batch) runtime checks behind an env flag so the
+# hot path stays cheap; the always-on asserts below are O(masked positions) only.
+DEBUG = os.environ.get("PROTEINLM_DEBUG", "") not in ("", "0", "false", "False")
 
 # ESMC sequence vocabulary (matches evolutionaryscale/esm SEQUENCE_VOCAB, 33 tokens).
 VOCAB = ["<cls>", "<pad>", "<eos>", "<unk>",
@@ -19,6 +23,8 @@ TOK2ID = {t: i for i, t in enumerate(VOCAB)}
 AA_MIN, AA_MAX = 4, 24                       # standard amino acids occupy ids [4, 24)
 CLS, PAD, EOS, UNK, MASK = (TOK2ID[t] for t in ("<cls>", "<pad>", "<eos>", "<unk>", "<mask>"))
 STD_AA_IDS = list(range(AA_MIN, AA_MAX))      # for the 10%-random-replacement rule
+# Special tokens that must NEVER be selected as an MLM target (labels stay -100 there).
+SPECIAL_IDS = frozenset({CLS, PAD, EOS, MASK})
 
 
 def encode(seq: str) -> list[int]:
@@ -62,6 +68,26 @@ def mask_tokens(ids: list[int], mask_rate: float, rng: random.Random):
             elif r < 0.9:
                 input_ids[i] = rng.choice(STD_AA_IDS)
             # else 0.9..1.0: leave unchanged
+
+    # --- runtime guardrails (cheap; iterate only over the few masked positions) ---
+    # A position is a "target" iff its label != -100. Guard the MLM contract so a
+    # masking bug fails loudly here instead of silently corrupting the loss.
+    for i, lab in enumerate(labels):
+        if lab == -100:
+            # Non-target: input must be untouched (no leakage of mask/random into a
+            # position that contributes nothing to the loss).
+            assert input_ids[i] == ids[i], (
+                f"non-target position {i} was modified ({ids[i]}->{input_ids[i]})")
+            continue
+        # Target invariants:
+        assert i not in (0, len(ids) - 1), f"<cls>/<eos> position {i} selected as MLM target"
+        assert lab == ids[i], f"label {lab} != original token {ids[i]} at {i}"
+        assert lab not in SPECIAL_IDS, (
+            f"special token id {lab} selected as MLM target at position {i}")
+        # Masked input is either <mask> (80%), a random std AA (10%), or the original
+        # token left unchanged (10%). It must never become a *different* special token.
+        assert input_ids[i] == MASK or input_ids[i] in STD_AA_IDS or input_ids[i] == ids[i], (
+            f"masked input {input_ids[i]} at {i} is neither <mask>, a std AA, nor unchanged")
     return input_ids, labels
 
 
@@ -107,6 +133,15 @@ def collate(batch, pad_id: int = PAD):
         input_ids[i, :k] = torch.tensor(b["input_ids"])
         labels[i, :k] = torch.tensor(b["labels"])
         attn[i, :k] = True
+    # Always-on cheap guard: padding positions must contribute nothing to the loss.
+    assert bool((labels[~attn] == -100).all()), "padding position carries a non-(-100) label"
+    if DEBUG:
+        # Targets only fall on real (non-padding) tokens, and never on a special id.
+        target = labels != -100
+        assert bool((target <= attn).all()), "an MLM target landed on a padding position"
+        assert not bool((labels == PAD).any() or (labels == CLS).any()
+                        or (labels == EOS).any() or (labels == MASK).any()), \
+            "a special token id appears as an MLM label"
     return {"input_ids": input_ids, "labels": labels, "attention_mask": attn}
 
 

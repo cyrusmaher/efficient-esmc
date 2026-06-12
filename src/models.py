@@ -79,6 +79,49 @@ ESMC_CONFIGS = {
 }
 
 
+# ----------------------------------------------------------------------------------------
+# Param-match guardrail
+# ----------------------------------------------------------------------------------------
+def body_param_count(model: nn.Module) -> int:
+    """Non-embedding BODY param count of a GemmaProteinMLM (the matched metric).
+
+    BODY = all params MINUS the vocab-indexed tensors: the token embedding
+    (`body.embed_tokens`), the Per-Layer-Embeddings (`body.embed_tokens_per_layer`),
+    and the untied MLM head (`mlm_head`). The 64-token protein vocab makes these
+    negligible vs the body, but excluding them is what makes Arm-2 vs Arm-3 apples-to-
+    apples (see module docstring). Missing the E2B quirks (num_kv_shared_layers /
+    use_double_wide_mlp / layer_types) once gave a 1.323B vs 1.877B (42%) mismatch —
+    this counter + check_param_match below is the guard against that recurring.
+    """
+    total = sum(p.numel() for p in model.parameters())
+    excluded = 0
+    body = getattr(model, "body", None)
+    for attr_owner, name in ((body, "embed_tokens"),
+                             (body, "embed_tokens_per_layer"),
+                             (model, "mlm_head")):
+        mod = getattr(attr_owner, name, None) if attr_owner is not None else None
+        if mod is not None:
+            excluded += sum(p.numel() for p in mod.parameters())
+    return total - excluded
+
+
+def check_param_match(body_a: nn.Module, body_b: nn.Module, tol: float = 0.05) -> dict:
+    """Assert two models' NON-EMBEDDING BODY param counts agree within `tol` (fractional).
+
+    Returns a small dict {n_a, n_b, rel_diff} for logging. Raises AssertionError with a
+    descriptive message on mismatch — the explicit guard against the historical Arm-2/Arm-3
+    42% body-param divergence. Callable from tests and (optionally) at build time.
+    """
+    n_a = body_param_count(body_a)
+    n_b = body_param_count(body_b)
+    denom = max(n_a, n_b, 1)
+    rel = abs(n_a - n_b) / denom
+    assert rel <= tol, (
+        f"body param mismatch: {n_a:,} vs {n_b:,} (rel diff {rel:.3%} > tol {tol:.1%}). "
+        f"Check num_kv_shared_layers / use_double_wide_mlp / layer_types match between arms.")
+    return {"n_a": n_a, "n_b": n_b, "rel_diff": rel}
+
+
 def _meta_for(arm: str, size: str, model: nn.Module, extra: dict | None = None) -> dict:
     """Lightweight, JSON-serialisable description of the built model for run logs."""
     n_params = sum(p.numel() for p in model.parameters())
@@ -212,6 +255,16 @@ def _build_gemma_scratch(size: str, device: str, attn_impl: str = "eager"):
     from models_gemma import GemmaProteinMLM
     config = _gemma_config(size)
     model = GemmaProteinMLM.from_scratch(config, attn_impl=attn_impl).to(device)
+
+    # Optional build-time guard (PROTEINLM_DEBUG): for matched-e2b, the Arm-2 (scratch)
+    # body MUST equal the Arm-3 (pretrained) body — they share `_gemma_config("matched-e2b")`
+    # structurally, so a second scratch build is a download-free proxy for the pretrained
+    # body shape. This catches a dropped E2B quirk (the historical 42% mismatch) at build
+    # without the ~28GB E2B download. Cheap check stays off by default to keep builds fast.
+    if size == "matched-e2b" and os.environ.get("PROTEINLM_DEBUG", "") not in (
+            "", "0", "false", "False"):
+        ref = GemmaProteinMLM.from_scratch(_gemma_config("matched-e2b"), attn_impl=attn_impl)
+        check_param_match(model, ref, tol=0.05)
 
     def forward_fn(batch):
         # PACKED loader -> route integer seq_id (Gemma builds a 4D block-diagonal

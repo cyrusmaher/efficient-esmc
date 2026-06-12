@@ -53,6 +53,10 @@ from data import mask_tokens, CLS, EOS, PAD, MASK, STD_AA_IDS  # noqa: F401
 
 PAD_SEG = -1  # seq_id sentinel for padding positions (attends to nothing)
 
+# Gate expensive (per-batch tensor) checks behind an env flag; always-on asserts
+# below are O(L) per emitted block only.
+DEBUG = os.environ.get("PROTEINLM_DEBUG", "") not in ("", "0", "false", "False")
+
 
 # --------------------------------------------------------------------------- #
 # Memmap-backed corpus
@@ -149,6 +153,21 @@ class PackedMLM(IterableDataset):
             seq_id[i:j] = seg[i:j]
             i = j
 
+        # --- runtime guardrails (cheap; one O(L) pass over the block) ---
+        # Real (packed) positions are [0, n); the leftover tail [n, L) is padding.
+        # seq_id must be a valid non-negative segment id on real positions and exactly
+        # the PAD_SEG sentinel on padding; labels must be -100 on every padding slot.
+        for p in range(L):
+            sid = seq_id[p]
+            if p < n:
+                assert 0 <= sid < n, f"real position {p} has out-of-range seq_id {sid}"
+            else:
+                assert sid == PAD_SEG, f"padding position {p} has seq_id {sid} != PAD_SEG"
+                assert labels[p] == -100, f"padding position {p} carries label {labels[p]}"
+                assert input_ids[p] == PAD, f"padding position {p} input {input_ids[p]} != PAD"
+        # A block is never a single all-padding row (n>=1 means >=1 real sequence).
+        assert n >= 1, "emitted an all-padding block (no real tokens)"
+
         return {
             "input_ids": input_ids,   # length max_len, padded with PAD
             "labels": labels,         # length max_len, -100 except masked residues
@@ -232,6 +251,19 @@ def collate(batch):
     labels = torch.tensor([b["labels"] for b in batch], dtype=torch.long)
     seq_id = torch.tensor([b["seq_id"] for b in batch], dtype=torch.long)
     key_padding = seq_id != PAD_SEG                           # (B, L) True = real token
+
+    # --- always-on cheap guards ---
+    # seq_id integers are valid: either the PAD_SEG sentinel or a non-negative segment.
+    assert bool((seq_id >= PAD_SEG).all()), "seq_id below PAD_SEG sentinel"
+    # No row may be entirely padding (a real run-of-the-loop block always has >=1 token).
+    assert bool(key_padding.any(dim=1).all()), "a packed row is all-padding (no real token)"
+    # Loss-bearing labels (-100 elsewhere) must sit only on real (non-padding) tokens.
+    assert bool(((labels != -100) <= key_padding).all()), \
+        "an MLM target landed on a padding (PAD_SEG) position"
+    if DEBUG:
+        # No special token id is ever a target label (per-segment masking guarantees this).
+        for sp in (CLS, EOS, PAD, MASK):
+            assert not bool((labels == sp).any()), f"special id {sp} appears as an MLM label"
     return {
         "input_ids": input_ids,            # (B, L)
         "labels": labels,                  # (B, L), -100 except masked residues

@@ -194,7 +194,26 @@ def main():
             count_mask = batch.get("attention_mask")
             if count_mask is None:
                 count_mask = batch["key_padding_mask"]
-            tokens_seen += int(count_mask.sum().item())
+            real_tokens = int(count_mask.sum().item())
+            # Guardrail: the per-step real-token count must EXCLUDE padding (count_mask is a
+            # 2D bool padding/key-padding mask, True=real). It can never reach B*L (all real)
+            # unless every row is full, and never the B*L*L footgun (3D mask summed by mistake).
+            assert 0 < real_tokens <= count_mask.numel(), (
+                f"real-token count {real_tokens} outside (0, {count_mask.numel()}] — "
+                f"padding not excluded or a 3D mask was summed")
+            tokens_seen += real_tokens
+
+            # First-batch only: observed mask rate must be within +/-3pp of cfg.mask_rate.
+            # Targets are labels != -100, measured over REAL tokens minus the 2 special
+            # tokens per sequence (<cls>/<eos>) which are never maskable.
+            if step == 0:
+                n_masked = int((labels != -100).sum().item())
+                n_seqs = count_mask.shape[0] if count_mask.dim() >= 1 else 1
+                maskable = max(real_tokens - 2 * n_seqs, 1)
+                obs_rate = n_masked / maskable
+                assert abs(obs_rate - cfg.mask_rate) <= 0.03, (
+                    f"observed mask rate {obs_rate:.3f} differs from cfg.mask_rate "
+                    f"{cfg.mask_rate:.3f} by > 3pp on the first batch")
 
             lr = lr_at(step, cfg.lr, cfg.warmup, cfg.steps)
             for g in opt.param_groups:
