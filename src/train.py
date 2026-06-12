@@ -28,6 +28,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from data import MLMConfig, make_loader, VOCAB  # noqa: E402
 from models import build_model  # noqa: E402
 
+# data_packed is imported lazily in main() only when --loader packed is used, so the
+# streaming path has no extra import cost.
+
 V = len(VOCAB)  # 33 real tokens; model logits are width-64 (padded), cross-entropy ignores >=33.
 
 # runs/ lives at repo root (one level up from src/); gitignored.
@@ -82,7 +85,19 @@ def main():
                    choices=["esmc", "gemma-scratch", "gemma-pretrained"])
     p.add_argument("--size", default="matched-small",
                    choices=["matched-small", "matched-e2b"])
-    p.add_argument("--data", default="/home/cyrus/data/protein/uniref/uniref50.fasta.gz")
+    p.add_argument("--data", default="/home/cyrus/data/protein/uniref/uniref50.fasta.gz",
+                   help="streaming loader: a UniRef .fasta.gz; packed loader: the <prefix> "
+                        "of the .bin/.idx written by prepare_uniref.py.")
+    p.add_argument("--loader", default="streaming", choices=["streaming", "packed"],
+                   help="'streaming' = data.py (right-padded, file order); 'packed' = "
+                        "data_packed.py (shuffled, packed fixed-len blocks; for the 2B run). "
+                        "Both arms get IDENTICAL batches; packed emits integer seq_id and the "
+                        "factory routes it to ESMC.sequence_id / Gemma's 4D block mask.")
+    p.add_argument("--attn_impl", default="eager",
+                   choices=["eager", "sdpa", "flash_attention_2"],
+                   help="Gemma attention backend. 'eager' for smoke/correctness; "
+                        "'sdpa'/'flash_attention_2' for 2B-run throughput (the 4D "
+                        "bidirectional/packed mask is honored on all paths).")
     p.add_argument("--batch_size", type=int, default=16)
     p.add_argument("--max_len", type=int, default=512)
     p.add_argument("--mask_rate", type=float, default=0.15)
@@ -105,7 +120,8 @@ def main():
     device = "cuda"
 
     # --- build model via the factory ---
-    model, forward_fn, model_meta = build_model(cfg.arm, cfg.size, device)
+    model, forward_fn, model_meta = build_model(cfg.arm, cfg.size, device,
+                                                attn_impl=cfg.attn_impl)
     n_params = model_meta["n_params"]
     print(f"[setup] arm={cfg.arm} size={cfg.size} model={model_meta.get('model')} "
           f"params={n_params/1e6:.1f}M")
@@ -138,12 +154,25 @@ def main():
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, betas=(0.9, 0.95),
                             weight_decay=cfg.weight_decay)
 
-    data_cfg = MLMConfig(fasta_path=cfg.data, max_len=cfg.max_len, mask_rate=cfg.mask_rate,
-                         seed=cfg.seed)
-    loader = make_loader(data_cfg, batch_size=cfg.batch_size, num_workers=cfg.num_workers)
+    # Loader selection. Both produce dict batches the factory's forward_fn handles:
+    #   * streaming -> {input_ids, labels, attention_mask (B,T) bool}  (token count = mask.sum)
+    #   * packed    -> {input_ids, labels, seq_id (B,T) int, key_padding_mask (B,T) bool}
+    # Token counting below uses key_padding_mask (packed) or attention_mask (streaming) so it
+    # is always the real-token count (NOT B*L*L); the 3D-mask footgun is avoided by design —
+    # data_packed emits integer seq_id, not a dense attention_mask (see data_packed.py).
+    if cfg.loader == "packed":
+        from data_packed import make_packed_loader  # noqa: E402
+        loader = make_packed_loader(cfg.data, batch_size=cfg.batch_size, max_len=cfg.max_len,
+                                    mask_rate=cfg.mask_rate, seed=cfg.seed,
+                                    num_workers=cfg.num_workers)
+    else:
+        data_cfg = MLMConfig(fasta_path=cfg.data, max_len=cfg.max_len, mask_rate=cfg.mask_rate,
+                             seed=cfg.seed)
+        loader = make_loader(data_cfg, batch_size=cfg.batch_size, num_workers=cfg.num_workers)
 
-    print(f"[setup] data={cfg.data} batch={cfg.batch_size} max_len={cfg.max_len} "
-          f"steps={cfg.steps} lr={cfg.lr} baseline ln(20)={math.log(20):.3f} nats")
+    print(f"[setup] loader={cfg.loader} data={cfg.data} batch={cfg.batch_size} "
+          f"max_len={cfg.max_len} steps={cfg.steps} lr={cfg.lr} "
+          f"baseline ln(20)={math.log(20):.3f} nats")
 
     model.train()
     it = iter(loader)
@@ -160,7 +189,12 @@ def main():
             batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()
                      if isinstance(v, torch.Tensor)}
             labels = batch["labels"]
-            tokens_seen += int(batch["attention_mask"].sum().item())
+            # Real-token count per batch. Streaming: 2D bool attention_mask. Packed: 2D bool
+            # key_padding_mask (NOT a 3D attention_mask — see data_packed.py). Never B*L*L.
+            count_mask = batch.get("attention_mask")
+            if count_mask is None:
+                count_mask = batch["key_padding_mask"]
+            tokens_seen += int(count_mask.sum().item())
 
             lr = lr_at(step, cfg.lr, cfg.warmup, cfg.steps)
             for g in opt.param_groups:

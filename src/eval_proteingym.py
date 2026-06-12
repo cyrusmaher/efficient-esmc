@@ -1,9 +1,16 @@
 """ProteinGym substitution variant-effect evaluation harness (zero-shot, MLM).
 
-Model-agnostic: any `forward_fn(input_ids, attention_mask) -> logits (B, T, vocab)` works
-(the interface ESMC and `GemmaProteinMLM` both expose). Scores variants with ESM-style
-masked-marginal (default) or wt-marginal scoring, then Spearman-correlates predicted scores
-against the experimental `DMS_score` per assay. Headline metric = mean Spearman across assays.
+Scoring is model-agnostic at the FUNCTION boundary: `evaluate_proteingym` / `score_assay`
+take any `forward_fn(input_ids, attention_mask) -> logits (B, T, vocab)`. The two arms expose
+DIFFERENT native signatures (ESMC: `forward(sequence_tokens=, sequence_id=) -> ESMCOutput`;
+GemmaProteinMLM: `forward(input_ids, attention_mask) -> logits`), so each must be wrapped into
+that `(input_ids, attention_mask) -> logits` adapter before being passed in:
+  * In-process (train.py --eval): the factory's forward_fn is wrapped there for BOTH arms.
+  * From a checkpoint (this CLI): `_build_forward_fn` builds the adapter; it supports BOTH
+    `--arm gemma-*` (in env `ml`) and `--arm esmc` (in env `protein-esm`, where `esm` imports).
+Scores variants with ESM-style masked-marginal (default) or wt-marginal scoring, then
+Spearman-correlates predicted scores against the experimental `DMS_score` per assay. Headline
+metric = mean Spearman across assays.
 
 Methods §7. Scoring (masked-marginal):
     score(variant) = Σ_{p in mutated positions} [ logP(mut_aa_p | x_masked@p) − logP(wt_aa_p | x_masked@p) ]
@@ -294,11 +301,12 @@ def evaluate_proteingym(forward_fn: ForwardFn, *, n_assays: Optional[int] = None
 
 
 # ---------------------------------------------------------------------------
-# Model loading (for CLI). Builds a GemmaProteinMLM; --checkpoint loads a state_dict.
+# Model loading (for CLI). Builds the requested arm and wraps it into the
+# (input_ids, attention_mask) -> logits adapter the scorer expects.
 # ---------------------------------------------------------------------------
-def _build_forward_fn(checkpoint: Optional[str], device: str):
-    """Return a forward_fn. With a checkpoint, load a full GemmaProteinMLM; otherwise build a
-    small random-init model (for harness validation)."""
+def _build_gemma_forward_fn(checkpoint: Optional[str], device: str):
+    """Gemma arms (env `ml`). With a checkpoint, load a full GemmaProteinMLM; otherwise
+    build a small random-init model (harness validation)."""
     import models_gemma as mg
 
     if checkpoint:
@@ -328,10 +336,58 @@ def _build_forward_fn(checkpoint: Optional[str], device: str):
     return forward_fn
 
 
+def _build_esmc_forward_fn(checkpoint: Optional[str], device: str, size: str = "matched-small"):
+    """ESMC arm (env `protein-esm`; `esm` imported lazily so the Gemma CLI path stays usable
+    in `ml`). Builds the ESMC model at `size`, optionally loads a checkpoint state_dict, and
+    adapts ESMC's `(sequence_tokens, sequence_id) -> ESMCOutput.sequence_logits` to the
+    `(input_ids, attention_mask) -> logits` interface the scorer uses (eval is unpacked, so
+    sequence_id = the bool padding mask)."""
+    from esm.models.esmc import ESMC
+    from esm.tokenization import EsmSequenceTokenizer
+    from models import ESMC_CONFIGS
+
+    sz = ESMC_CONFIGS[size]
+    net = ESMC(sz.d_model, sz.n_heads, sz.n_layers, EsmSequenceTokenizer(),
+               use_flash_attn=sz.use_flash_attn)
+    if checkpoint:
+        ckpt = torch.load(checkpoint, map_location=device)
+        state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+        net.load_state_dict(state)
+    net = net.to(device).eval()
+
+    @torch.no_grad()
+    def forward_fn(input_ids, attention_mask):
+        return net(sequence_tokens=input_ids, sequence_id=attention_mask).sequence_logits
+
+    return forward_fn
+
+
+def _build_forward_fn(checkpoint: Optional[str], device: str,
+                      arm: str = "gemma", size: str = "matched-small"):
+    """Return an (input_ids, attention_mask) -> logits forward_fn for the requested arm.
+
+    arm: 'gemma' (default; GemmaProteinMLM, env `ml`) or 'esmc' (env `protein-esm`). Both arms
+    are first-class: a checkpoint from either `train.py --arm ...` can be scored here, given the
+    matching env. Their state_dict keys differ (ESMC `sequence_head` vs Gemma `mlm_head`), so the
+    arm MUST be selected explicitly — there is no auto-detection across the two model classes.
+    """
+    if arm == "esmc":
+        return _build_esmc_forward_fn(checkpoint, device, size=size)
+    if arm in ("gemma", "gemma-scratch", "gemma-pretrained"):
+        return _build_gemma_forward_fn(checkpoint, device)
+    raise ValueError(f"unknown arm '{arm}' (expected 'gemma' or 'esmc')")
+
+
 def main():
     ap = argparse.ArgumentParser(description="ProteinGym substitution variant-effect eval")
     ap.add_argument("--assays", type=int, default=None, help="limit number of assays")
     ap.add_argument("--mode", choices=["masked", "wt"], default="masked")
+    ap.add_argument("--arm", choices=["gemma", "esmc"], default="gemma",
+                    help="model family of --checkpoint. 'gemma' (env ml) or 'esmc' "
+                         "(env protein-esm). State_dict keys differ, so this is explicit.")
+    ap.add_argument("--size", choices=["matched-small", "matched-e2b"], default="matched-small",
+                    help="ESMC arm only: config tier used to instantiate the model before "
+                         "loading the checkpoint.")
     ap.add_argument("--checkpoint", type=str, default=None,
                     help="model checkpoint; if omitted a small random model is built")
     ap.add_argument("--batch-size", type=int, default=32)
@@ -342,7 +398,7 @@ def main():
     ap.add_argument("--data-dir", type=str, default=DATA_DIR)
     args = ap.parse_args()
 
-    forward_fn = _build_forward_fn(args.checkpoint, args.device)
+    forward_fn = _build_forward_fn(args.checkpoint, args.device, arm=args.arm, size=args.size)
     run_id = args.run_id
     if run_id is None and args.checkpoint:
         run_id = os.path.splitext(os.path.basename(args.checkpoint))[0]

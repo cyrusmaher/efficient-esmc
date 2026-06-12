@@ -47,6 +47,12 @@ def gemma4_e4b_text_config(**overrides) -> Gemma4TextConfig:
     NOTE on heads: the E4B card lists "8 heads / 2 KV". transformers' Gemma4TextConfig
     default uses 4 KV heads; we follow the METHODS doc (2 KV, GQA). Pass overrides to
     track the exact released config.json once E4B is downloaded.
+
+    hidden_size_per_layer_input is set EXPLICITLY (not left to the transformers default)
+    so the Per-Layer-Embeddings (PLE) size — and therefore the non-embedding/body param
+    count the experiment matches on — can never silently change if the library default
+    drifts. The released E2B/E4B configs use 256; we mirror that here. (small_test_config
+    likewise sets it explicitly.)
     """
     cfg = dict(
         vocab_size=PROTEIN_VOCAB_SIZE,
@@ -57,6 +63,7 @@ def gemma4_e4b_text_config(**overrides) -> Gemma4TextConfig:
         num_attention_heads=8,
         num_key_value_heads=2,
         head_dim=256,
+        hidden_size_per_layer_input=256,  # PLE dim; explicit so PLE/body param count is pinned
         sliding_window=512,
         max_position_embeddings=8192,
         tie_word_embeddings=False,  # untie (ESMC unties; lets MLM head differ from embedding)
@@ -93,30 +100,47 @@ def small_test_config(**overrides) -> Gemma4TextConfig:
     return Gemma4TextConfig(**cfg)
 
 
-def _make_bidirectional(config: Gemma4TextConfig) -> Gemma4TextConfig:
-    """Flip a Gemma4 text config from causal to bidirectional (in place)."""
+def _make_bidirectional(config: Gemma4TextConfig,
+                        attn_impl: str = "eager") -> Gemma4TextConfig:
+    """Flip a Gemma4 text config from causal to bidirectional (in place).
+
+    `attn_impl` selects the attention backend and is CONFIGURABLE on purpose:
+      * 'eager'  (default) — always honors the explicit 4D mask; safest for the
+        bidirectionality/packing guarantee, used for smoke + correctness tests.
+      * 'sdpa' / 'flash_attention_2' — fast paths for the 2B run. Because we set
+        use_bidirectional_attention='all' (per-layer is_causal=False) AND pass the
+        full 4D additive mask (bidirectional + block-diagonal for packed seq_id),
+        the bidirectional/packing semantics are still honored on the fast paths.
+    The big run must NOT be silently forced to 'eager' — pass attn_impl explicitly.
+    """
+    if attn_impl not in ("eager", "sdpa", "flash_attention_2"):
+        raise ValueError(f"unknown attn_impl '{attn_impl}'")
     # Power feature in transformers 5.11 masking_utils: create_causal_mask /
     # create_sliding_window_causal_mask return the *bidirectional* mask when
     # config.is_causal is False.
     config.is_causal = False
-    # Per-layer attention modules read this to set their own is_causal flag.
+    # Per-layer attention modules read this to set their own is_causal flag (matters
+    # for the sdpa/flash fast paths, which otherwise default to causal).
     config.use_bidirectional_attention = "all"
-    # Eager attention always honors the explicit 4D mask -> safest for the
-    # bidirectionality guarantee at small scale. (Swap to 'sdpa'/'flash_attention_2'
-    # for throughput at full scale; the 4D bidirectional mask still applies.)
-    config._attn_implementation = "eager"
+    config._attn_implementation = attn_impl
     return config
 
 
 class GemmaProteinMLM(nn.Module):
     """Bidirectional Gemma4 MLM encoder for proteins.
 
-    forward(input_ids, attention_mask) -> logits (B, T, vocab=64).
+    forward(input_ids, attention_mask=None, seq_id=None) -> logits (B, T, vocab=64).
+      * attention_mask: (B, T) bool/0-1 PADDING mask (unpacked loader).
+      * seq_id: (B, T) int per-token SEGMENT id for PACKED batches (PAD_SEG=-1 on
+        padding); when present, a 4D block-diagonal bidirectional mask is built from it
+        so packed sequences never attend across boundaries. Mutually exclusive in
+        practice (packed loader emits seq_id; streaming loader emits attention_mask).
     """
 
-    def __init__(self, config: Gemma4TextConfig, _build_body: bool = True):
+    def __init__(self, config: Gemma4TextConfig, _build_body: bool = True,
+                 attn_impl: str = "eager"):
         super().__init__()
-        _make_bidirectional(config)
+        _make_bidirectional(config, attn_impl=attn_impl)
         self.config = config
         self.vocab_size = config.vocab_size
         if _build_body:
@@ -124,8 +148,18 @@ class GemmaProteinMLM(nn.Module):
             self._init_io()
 
     def _init_io(self):
-        """Install a fresh protein token embedding + MLM head (overwrites whatever
-        the body was built/loaded with). Keeps everything else (RoPE, norms, body)."""
+        """Install fresh protein I/O (token embedding + Per-Layer Embeddings + MLM
+        head), overwriting whatever the body was built/loaded with. Everything else
+        (RoPE, norms, attention/MLP body weights, the PLE projection) is kept.
+
+        This is the SINGLE source of truth for the vocab-indexed parameters, so the
+        from_scratch (Arm 2) and from_pretrained (Arm 3) paths produce IDENTICAL I/O
+        structure -> the converted model stays param-matched to the from-scratch model.
+        Critically, Gemma4's Per-Layer Embeddings (`embed_tokens_per_layer`) is also
+        NLP-token-indexed: at the released config it is a ~262k-vocab table (~2.75B
+        params). It cannot transfer to proteins and must be rebuilt for the 64-token
+        vocab, or Arm 3 would keep the huge NLP PLE -> breaking body-transfer AND the
+        param match (see docs/METHODS.md sec. 2: "body-transfer", PLE re-init)."""
         hidden = self.config.hidden_size
         # Fresh 64-token embedding. Gemma4 uses a *scaled* word embedding internally
         # (multiplies by sqrt(hidden)); reuse the body's embedding class so scaling
@@ -136,19 +170,86 @@ class GemmaProteinMLM(nn.Module):
         )
         self.body.set_input_embeddings(emb)
         self.body.config.vocab_size = self.vocab_size
+        self.config.vocab_size = self.vocab_size
+        # Fresh Per-Layer Embeddings for the protein vocab. Mirror exactly how
+        # Gemma4TextModel.__init__ builds it (packed dim = num_layers * per_layer_dim,
+        # embed_scale = sqrt(per_layer_dim)), but with vocab_size_per_layer_input = 64.
+        per_layer_dim = self.config.hidden_size_per_layer_input
+        # Defensive: every Gemma4-E2B/E4B config in this experiment HAS a PLE
+        # (hidden_size_per_layer_input = 256). If it were 0/None the rebuild below
+        # would be skipped, leaving the huge NLP-vocab PLE table in place -> breaks
+        # body-transfer (Arm 3) AND the param match between Arms 2 and 3. We REQUIRE
+        # it rather than silently skipping (see docs/METHODS.md sec. 2: PLE re-init).
+        assert per_layer_dim, (
+            f"hidden_size_per_layer_input={per_layer_dim!r}: Gemma4 PLE is missing, so the "
+            f"protein PLE cannot be (re)built. This breaks body-transfer and the Arm2/Arm3 "
+            f"param match. Set config.hidden_size_per_layer_input (E2B/E4B use 256)."
+        )
+        self.config.vocab_size_per_layer_input = self.vocab_size
+        self.body.config.vocab_size_per_layer_input = self.vocab_size
+        ple = self.body.embed_tokens_per_layer.__class__(
+            self.vocab_size,
+            self.config.num_hidden_layers * per_layer_dim,
+            self.config.pad_token_id,
+            embed_scale=per_layer_dim**0.5,
+        )
+        # Match the device/dtype of the (possibly pretrained) body.
+        ref = self.body.embed_tokens_per_layer.weight
+        self.body.embed_tokens_per_layer = ple.to(device=ref.device, dtype=ref.dtype)
         # MLM head: hidden -> vocab (untied from embedding).
         self.mlm_head = nn.Linear(hidden, self.vocab_size, bias=False)
         nn.init.normal_(self.mlm_head.weight, std=self.config.initializer_range)
 
+    def _packed_mask_mapping(self, input_ids: torch.Tensor, seq_id: torch.Tensor) -> dict:
+        """Build the per-layer-type 4D additive mask dict for a PACKED batch.
+
+        Uses transformers' own bidirectional mask builders with an `and_mask_function`
+        that enforces same-(non-padding-)segment attention (`seq_id[i] == seq_id[j]`),
+        i.e. block-diagonal isolation. Returns {'full_attention': mask,
+        'sliding_attention': mask}; Gemma4TextModel.forward accepts this dict directly
+        (it then skips its own causal-mask creation). Works on eager AND sdpa/flash:
+        the 4D mask fully encodes both bidirectionality and the packing constraint.
+        """
+        from transformers import masking_utils as mu
+        B, T = input_ids.shape
+        # The mask builders only read inputs_embeds' (B, T, *) shape + device + dtype, so pass a
+        # zero-strided proxy instead of recomputing the (large) token embedding here — the body's
+        # own forward computes the real embeddings. dtype mirrors the body's compute dtype.
+        proxy_dtype = self.body.embed_tokens.weight.dtype
+        inputs_embeds = torch.empty(
+            (B, T, 1), device=input_ids.device, dtype=proxy_dtype
+        ).expand(B, T, self.config.hidden_size)
+        position_ids = torch.arange(T, device=input_ids.device).unsqueeze(0).expand(B, T)
+        mask_kwargs = dict(config=self.config, inputs_embeds=inputs_embeds,
+                           attention_mask=None, past_key_values=None,
+                           position_ids=position_ids)
+        # seq_id equality => block-diagonal; PAD_SEG (-1) positions only match other
+        # PAD_SEG positions, isolating leftover/padding (those are -100 in labels).
+        and_fn = mu.packed_sequence_mask_function(seq_id)
+        return {
+            "full_attention": mu.create_bidirectional_mask(
+                **mask_kwargs, and_mask_function=and_fn),
+            "sliding_attention": mu.create_bidirectional_sliding_window_mask(
+                **mask_kwargs, and_mask_function=and_fn),
+        }
+
     def forward(self, input_ids: torch.Tensor,
-                attention_mask: torch.Tensor | None = None) -> torch.Tensor:
-        # Dataloader gives a bool (B,T) padding mask; Gemma4 wants 0/1 long/float.
-        if attention_mask is not None and attention_mask.dtype == torch.bool:
-            attention_mask = attention_mask.to(input_ids.dtype if input_ids.dtype
-                                               in (torch.long, torch.int) else torch.long)
+                attention_mask: torch.Tensor | None = None,
+                seq_id: torch.Tensor | None = None) -> torch.Tensor:
+        if seq_id is not None:
+            # PACKED path: build the 4D block-diagonal bidirectional mask from seq_id and
+            # pass it as the dict Gemma4 expects (per layer type). attention_mask is
+            # ignored here — seq_id already encodes which positions are real (PAD_SEG=-1).
+            mask_arg = self._packed_mask_mapping(input_ids, seq_id)
+        else:
+            # UNPACKED path: (B,T) padding mask. Gemma4 wants 0/1 long/float, not bool.
+            mask_arg = attention_mask
+            if mask_arg is not None and mask_arg.dtype == torch.bool:
+                mask_arg = mask_arg.to(input_ids.dtype if input_ids.dtype
+                                       in (torch.long, torch.int) else torch.long)
         out = self.body(
             input_ids=input_ids,
-            attention_mask=attention_mask,
+            attention_mask=mask_arg,
             use_cache=False,
         )
         hidden = out.last_hidden_state
@@ -157,17 +258,24 @@ class GemmaProteinMLM(nn.Module):
     # ---- init modes -------------------------------------------------------
 
     @classmethod
-    def from_scratch(cls, config: Gemma4TextConfig) -> "GemmaProteinMLM":
-        """Arm 2: random-init Gemma4 architecture as a bidirectional protein MLM."""
-        return cls(config)
+    def from_scratch(cls, config: Gemma4TextConfig,
+                     attn_impl: str = "eager") -> "GemmaProteinMLM":
+        """Arm 2: random-init Gemma4 architecture as a bidirectional protein MLM.
+
+        attn_impl: 'eager' (default; smoke/correctness) or 'sdpa'/'flash_attention_2'
+        (2B run throughput). The 4D bidirectional/packed mask is honored on all paths.
+        """
+        return cls(config, attn_impl=attn_impl)
 
     @classmethod
     def from_pretrained(cls, repo: str = HF_E4B_REPO,
                         config: Gemma4TextConfig | None = None,
+                        attn_impl: str = "eager",
                         **hf_kwargs) -> "GemmaProteinMLM":
-        """Arm 3: load the released Gemma4-E4B TEXT backbone, then swap in a fresh
-        protein embedding + MLM head (LLM2Vec-style). The body weights (attention,
-        MLP, norms, RoPE) are pretrained; only the I/O is random.
+        """Arm 3: load the released Gemma4-E4B TEXT backbone, then swap in fresh
+        protein I/O (token embedding + Per-Layer Embeddings + MLM head), LLM2Vec-style.
+        The body weights (attention, MLP, norms, RoPE, PLE projection) are pretrained;
+        only the vocab-indexed tensors are random -> **body-transfer** (METHODS sec. 2).
 
         This downloads ~8GB on first call. The config path is validated cheaply via
         `from_pretrained_config_only` for tests.
@@ -177,12 +285,27 @@ class GemmaProteinMLM(nn.Module):
         # Load the text backbone with its pretrained weights at the NLP vocab.
         body = Gemma4TextModel.from_pretrained(repo, **hf_kwargs)
         cfg = body.config
-        _make_bidirectional(cfg)
+        _make_bidirectional(cfg, attn_impl=attn_impl)
         self.config = cfg
         self.vocab_size = PROTEIN_VOCAB_SIZE
         self.config.vocab_size = PROTEIN_VOCAB_SIZE
+        # The released E2B/E4B configs have hidden_size_per_layer_input = 256, so the
+        # ~262k-vocab NLP PLE (~2.75B params) MUST be rebuilt for the 64-token protein
+        # vocab in _init_io(). Validate it up front: if it were 0/None, _init_io()'s
+        # assert would fire there, but we surface the load-time invariant explicitly so
+        # the failure points at the loaded checkpoint, not at I/O construction.
+        assert getattr(cfg, "hidden_size_per_layer_input", 0), (
+            f"pretrained {repo} has hidden_size_per_layer_input="
+            f"{getattr(cfg, 'hidden_size_per_layer_input', None)!r}; expected the E2B/E4B "
+            f"value (256). Without it the NLP PLE table cannot be rebuilt -> body-transfer "
+            f"and the Arm2/Arm3 param match would silently break."
+        )
         self.body = body
-        self._init_io()  # overwrites the 262k embedding with the 64-token protein one
+        # _init_io() rebuilds BOTH the 262k token embedding AND the 262k-vocab
+        # Per-Layer Embeddings (~2.75B params) for the 64-token protein vocab, and
+        # sets config.vocab_size_per_layer_input = 64. Without the PLE rebuild Arm 3
+        # would keep the huge NLP PLE table -> breaks body-transfer + the param match.
+        self._init_io()
         return self
 
     @classmethod
