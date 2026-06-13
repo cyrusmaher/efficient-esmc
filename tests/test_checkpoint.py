@@ -61,3 +61,37 @@ def test_save_checkpoint_failure_is_nonfatal(tmp_path):
     bad = str(tmp_path / "no_such_subdir" / "latest.pt")   # parent dir doesn't exist
     assert train.save_checkpoint(bad, model, opt, 1, 1, {}) is False
     assert not os.path.exists(bad) and not os.path.exists(bad + ".tmp")
+
+
+def test_cpu_checkpoint_has_no_cuda_rng():
+    # finding-4 guard: a CPU model must not capture CUDA RNG (which would init CUDA).
+    import tempfile
+    model, opt = _tiny_model_opt()                          # CPU model
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "latest.pt")
+        assert train.save_checkpoint(p, model, opt, 1, 1, {})
+        assert torch.load(p, map_location="cpu", weights_only=False)["cuda_rng"] is None
+
+
+def test_factory_ckpt_eval_roundtrip(tmp_path):
+    # finding-3 fix: a train.py checkpoint (arm+size+model) reconstructs via the factory
+    # in eval and produces a working (ids, attn) -> (B,T,64) forward — no model config needed.
+    pytest.importorskip("transformers")
+    try:
+        from models import build_model
+        import eval_proteingym as ev
+        model, _fwd, _meta = build_model("gemma-scratch", "matched-small", "cpu")
+    except Exception as e:                                  # Gemma4 absent (protein-esm env) etc.
+        pytest.skip(f"gemma-scratch factory unavailable: {e}")
+
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    path = str(tmp_path / "latest.pt")
+    assert train.save_checkpoint(path, model, opt, step=5, tokens_seen=10,
+                                 extra={"arm": "gemma-scratch", "size": "matched-small",
+                                        "run_id": "r"})
+    ckpt = torch.load(path, map_location="cpu", weights_only=False)
+    fwd = ev._forward_fn_from_factory_ckpt(ckpt, "cpu")
+    ids = torch.randint(4, 24, (2, 16))
+    attn = torch.ones(2, 16, dtype=torch.bool)
+    out = fwd(ids, attn)
+    assert out.shape == (2, 16, 64) and torch.isfinite(out).all()

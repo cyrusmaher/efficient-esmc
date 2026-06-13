@@ -395,16 +395,46 @@ def _build_esmc_forward_fn(checkpoint: Optional[str], device: str, size: str = "
     return forward_fn
 
 
+def _forward_fn_from_factory_ckpt(ckpt: dict, device: str):
+    """Rebuild ANY arm from a train.py rolling checkpoint and adapt it to the
+    (input_ids, attention_mask) -> logits scorer interface.
+
+    train.py checkpoints store `arm` + `size`, which are the AUTHORITATIVE architecture spec:
+    build_model(arm, size) reconstructs the exact model (so we never depend on serializing a
+    full HF config). We then load the trained `model` state_dict over it. This is uniform
+    across all arms and is why the checkpoint need not (and does not) carry a model config.
+    """
+    from models import build_model
+    arm = ckpt["arm"]
+    size = ckpt.get("size", "matched-small")
+    model, _fwd, _meta = build_model(arm, size, device)
+    model.load_state_dict(ckpt["model"])
+    model = model.to(device).eval()
+
+    @torch.no_grad()
+    def forward_fn(input_ids, attention_mask):
+        if arm == "esmc":
+            return model(sequence_tokens=input_ids, sequence_id=attention_mask).sequence_logits
+        return model(input_ids, attention_mask)
+
+    return forward_fn
+
+
 def _build_forward_fn(checkpoint: Optional[str], device: str,
                       arm: str = "gemma", size: str = "matched-small"):
     """Return an (input_ids, attention_mask) -> logits forward_fn for the requested arm.
 
-    arm: 'gemma' (default; GemmaProteinMLM, env `ml`), 'gemma-letter' (arm 4, GemmaLetterMLM,
-    env `ml`) or 'esmc' (env `protein-esm`). All arms are first-class: a checkpoint from any
-    `train.py --arm ...` can be scored here, given the matching env. Their state_dict keys differ
-    (ESMC `sequence_head` vs Gemma `mlm_head` vs gemma-letter's full `lm.*`), so the arm MUST be
-    selected explicitly — there is no auto-detection across the model classes.
+    A train.py rolling checkpoint (a dict carrying `arm`+`size`+`model`) is reconstructed
+    uniformly via the factory — build_model(arm, size) + load_state_dict — so it is reliably
+    evaluable regardless of arm (the checkpoint does NOT serialize a model config). Legacy
+    raw-state_dict / config-style checkpoints (and the no-checkpoint harness path) fall through
+    to the per-arm builders below; for those the arm MUST be selected explicitly (their
+    state_dict keys differ: ESMC `sequence_head` vs Gemma `mlm_head` vs gemma-letter `lm.*`).
     """
+    if checkpoint:
+        ckpt = torch.load(checkpoint, map_location=device)
+        if isinstance(ckpt, dict) and "arm" in ckpt and "size" in ckpt and "model" in ckpt:
+            return _forward_fn_from_factory_ckpt(ckpt, device)
     if arm == "esmc":
         return _build_esmc_forward_fn(checkpoint, device, size=size)
     if arm == "gemma-letter":

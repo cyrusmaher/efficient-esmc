@@ -80,13 +80,17 @@ def save_checkpoint(path: str, model, opt, step: int, tokens_seen: int, extra: d
     """
     tmp = path + ".tmp"
     try:
+        # Capture CUDA RNG only if the model is ACTUALLY on GPU — gating on
+        # torch.cuda.is_available() alone would initialize CUDA during CPU-only tests on a
+        # GPU box (and capture an unrelated device's RNG).
+        on_cuda = any(p.is_cuda for p in model.parameters())
         torch.save({
             "model": model.state_dict(),
             "optimizer": opt.state_dict(),
             "step": int(step),
             "tokens_seen": int(tokens_seen),
             "torch_rng": torch.get_rng_state(),
-            "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            "cuda_rng": torch.cuda.get_rng_state_all() if on_cuda else None,
             **extra,
         }, tmp)
         os.replace(tmp, path)
@@ -204,6 +208,14 @@ def main():
     # we re-seed it (below) so it draws fresh, statistically-equivalent samples.
     start_step, tokens_seen = 0, 0
     if cfg.resume:
+        # The reseed-on-resume trick is ONLY valid for the packed loader, which samples
+        # i.i.d. WITH REPLACEMENT (no position). The streaming loader is FILE-ORDERED, so a
+        # reseed would just remask the SAME initial batches while labelling them as later
+        # steps — replaying the prefix. Reject it rather than silently corrupt the schedule.
+        if cfg.loader != "packed":
+            raise SystemExit(
+                "--resume requires --loader packed (i.i.d. with-replacement sampling). The "
+                "streaming loader is file-ordered; resuming it would replay the corpus prefix.")
         ckpt = torch.load(cfg.resume, map_location=device)
         model.load_state_dict(ckpt["model"])
         if "optimizer" in ckpt:
@@ -308,22 +320,22 @@ def main():
                       f"tok={tokens_seen} mem={mem:.1f}GB t={wall_s:.0f}s")
 
             # Rolling checkpoint. step+1 = the NEXT step to run, so a resume starts exactly
-            # where this left off. Atomic + non-fatal (see save_checkpoint).
+            # where this left off. arm+size are the authoritative architecture spec (eval and
+            # resume rebuild via build_model(arm, size) + load_state_dict). Atomic + non-fatal.
             if cfg.ckpt_every and (step + 1) % cfg.ckpt_every == 0:
                 if save_checkpoint(ckpt_path, model, opt, step + 1, tokens_seen,
-                                   {"arm": cfg.arm, "size": cfg.size,
-                                    "config": config_fields, "run_id": run_id}):
+                                   {"arm": cfg.arm, "size": cfg.size, "run_id": run_id}):
                     print(f"[ckpt] step {step + 1} -> {ckpt_path}")
     except Exception:
         logger.set_status("failed")
         raise
 
-    # Always persist a final checkpoint (unless checkpointing is disabled) so the trained
-    # weights survive the process exit — the whole point of this run.
-    if cfg.ckpt_every:
+    # Persist a final checkpoint so the trained weights survive process exit — but ONLY if we
+    # actually ran steps. Saving when start_step >= cfg.steps (a resume already at/past target)
+    # would write step=cfg.steps and move the checkpoint's step metadata BACKWARDS.
+    if cfg.ckpt_every and start_step < cfg.steps:
         if save_checkpoint(ckpt_path, model, opt, cfg.steps, tokens_seen,
-                           {"arm": cfg.arm, "size": cfg.size,
-                            "config": config_fields, "run_id": run_id}):
+                           {"arm": cfg.arm, "size": cfg.size, "run_id": run_id}):
             print(f"[ckpt] final -> {ckpt_path}")
 
     logger.set_status("done")
