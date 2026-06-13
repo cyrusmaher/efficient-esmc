@@ -27,6 +27,10 @@ all trained on the same ~6.3T tokens (4.2M batch × 1.5M steps), 2-stage data cu
 2. **Unique-sequence diversity** — go beyond the 2.46B clusters (UniRef 83M / MGnify 372M /
    JGI 2B @70% id) with Logan (3.0B nr@90%) / OMG (3.3B). Quality-gate (AMPLIFY caution).
 3. **Optimizer: Muon** — the one mainstream-2025 lever ESMC skipped (~1.5× sample efficiency).
+   **ADOPTED as the next-round base** (built-in `torch.optim.Muon` on the 2D body + AdamW on
+   embeddings/PLE/heads/norms; `src/optim.py`), together with **gradient accumulation** to
+   effective batch ~256–512 (round-1's batch-12 / 6,144-tok was too noisy). LR re-tuned (sweep
+   `--muon_lr`, ~0.02). See docs/METHODS.md §6.
 4. **Sequence selection / dedup** — decouple the two jobs a single 70% threshold conflates
    (distributional balance vs preserving within-family comparative signal):
    - n_eff **phylogenetic reweighting** within clusters (keep members, downweight dense clades);

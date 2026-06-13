@@ -85,12 +85,32 @@ NCBI taxdump retained for the species-conditioning experiments. TBD: exact mixtu
 token budget (single-GPU → fixed sub-ESMC budget; see compute note), dedup/n_eff sampling.
 
 ## 6. Optimization
-Implemented in `src/train.py` (model-agnostic MLM loop): AdamW (β1=0.9, β2=0.95, weight_decay
-0.1), gradient clip 1.0, bf16 autocast. Loss = token-mean cross-entropy over masked positions
-(ignore_index=-100). At smoke scale: linear warmup (20 steps) → cosine decay to 0.1× peak; swap
-to full WSD + µP LR transfer (proxy d=512/L=16; LR ∝ 1/width·1/√depth, constant LR×WD product)
-for full runs. Held identical across arms; same token budget. TBD: ESMC's per-sequence length
-weighting (not yet applied — current loss is plain token-mean).
+Implemented in `src/train.py` (model-agnostic MLM loop), optimizer construction in `src/optim.py`.
+Loss = token-mean cross-entropy over masked positions (ignore_index=-100); gradient clip 1.0 (after
+accumulation); bf16 autocast with **fp32 master weights** (do NOT hand-cast). Linear warmup → cosine
+decay to 0.1× peak, applied as a shared multiplier to all groups of all optimizers; same token budget,
+held identical across arms.
+
+**Round-1 base (arms 1–4 as run): AdamW** (β1=0.9, β2=0.95, weight_decay 0.1), batch 12 / 6,144
+tokens/step. This was found to be noisy — far below ESMC's ~4.2M-token batch.
+
+**Next-round base: Muon + gradient accumulation** (`--optimizer muon`, default). Muon (the built-in
+`torch.optim.Muon`: canonical Keller-Jordan Newton-Schulz, coeffs (3.4445,−4.775,2.0315), 5 steps,
+Nesterov momentum 0.95, decoupled WD 0.1, `adjust_lr_fn="original"`) runs on the **2D body matrices**
+(the matched non-embedding quantity — attention/MLP/projection Linears); a paired **AdamW** (β 0.9/0.95)
+runs on everything Muon must not touch — the token embedding, Gemma PLE, and output head (vocab-indexed
+gathers, not matmuls) plus all norm/bias/scalar params (weight_decay 0 on the 1D group). The split mirrors
+`models.body_param_count`'s exclude set exactly. Muon casts only the gradient to bf16 internally; params
+and momentum stay fp32. **Gradient accumulation** (`--grad_accum K`) to effective batch ~256–512
+(`--steps`/`--warmup` count optimizer steps). The single-AdamW path (`--optimizer adamw`) is retained for
+the optimizer ablation. Adopting this is a **fresh re-run of all arms** with a re-tuned LR (Muon ~0.02,
+AdamW group ~3e-4; the AdamW-only ablation scales by √batch off 4e-4@batch-12 → ~1.4e-3 @ eff-256). The
+LR is UNTUNED for proteins — sweep `--muon_lr` before freezing the matched value.
+
+µP LR transfer (proxy d=512/L=16; LR ∝ 1/width·1/√depth, constant LR×WD product) still applies to the
+AdamW groups. Loss-scaling note: with `loss/accum` + reduction="mean" and variable per-micro masked-token
+counts, the accumulated grad is not the exact token-pooled mean — a small systematic effect applied
+identically to every arm (so it cancels in the comparison). TBD: ESMC's per-sequence length weighting.
 
 Validation (smoke): ESMC arm (54.9M µP-proxy, d512/h8/L16) on UniRef50 — loss 4.35→2.58 nats in
 300 steps (< ln(20)≈3.0 random baseline), ~5.4 GB GPU. Confirms the arm-1 path end-to-end.
