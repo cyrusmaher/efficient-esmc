@@ -251,6 +251,12 @@ def test_esmc_matched_e2b_body_about_1_94B():
         f"ESMC matched-e2b body {body:,} ({body/1e9:.4f}B) not ~1.94B "
         f"(rel diff {rel:.3%})."
     )
+    # Regression guard: models.body_param_count must itself exclude ESMC's embed +
+    # sequence_head (it's what the dashboard FLOPs axis uses as N). Compared against the
+    # independent local oracle above, so a future regression in either fails here.
+    assert models.body_param_count(net) == body, (
+        f"models.body_param_count={models.body_param_count(net):,} != "
+        f"_esmc_body_count={body:,} — ESMC embed/sequence_head no longer excluded.")
 
 
 def test_esmc_matched_e2b_body_within_5pct_of_gemma_body():
