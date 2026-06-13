@@ -1,0 +1,105 @@
+"""Optimizer construction for the protein-LM study.
+
+Next-round BASE: Muon (2D body matrices) + AdamW (everything else). Also supports single AdamW
+(the old base, retained for the optimizer ablation).
+
+Muon (torch.optim.Muon — canonical Keller-Jordan: Newton-Schulz coeffs (3.4445,-4.775,2.0315),
+5 steps, Nesterov momentum 0.95, decoupled weight decay, adjust_lr_fn="original") orthogonalizes
+the gradient update for 2D weight MATRICES. It must NOT see the token embedding, the Gemma
+Per-Layer-Embeddings (PLE), or the output head — those are 2D but vocab-indexed *gathers*, not the
+matmul matrices Muon is for (and Muon raises on anything that isn't ndim==2 anyway). So the split
+mirrors models.body_param_count's exclude set EXACTLY:
+  * MUON  group = the non-embedding BODY (the matched quantity): all attention q/k/v/o + MLP + the
+    Gemma per-layer projection Linears + ESMC fused-qkv/out/ffn Linears (every 2D param NOT excluded).
+  * ADAMW group = everything else: the excluded 2D tensors (embeddings / PLE / MLM-head /
+    ESMC embed+sequence_head) AND all 1D params (RMSNorm/LayerNorm/q_norm/k_norm weights, biases,
+    scalars). The 2D AdamW params get weight decay; the 1D ones get 0.0.
+
+A single WSD multiplier is applied to ALL groups of BOTH optimizers each step (set_lr_mult), so the
+Muon:AdamW LR ratio is preserved across warmup+decay.
+
+bf16/fp32: Muon casts only the gradient to bf16 internally for the Newton-Schulz iteration; params
+and momentum buffers stay in the param dtype (fp32 master weights) — composes with the train loop's
+bf16 autocast, no hand-casting.
+"""
+from __future__ import annotations
+
+import torch
+
+
+# (owner_attr, child_name) pairs whose params are the vocab-indexed tensors EXCLUDED from Muon.
+# Mirrors models.body_param_count() — keep in sync (test_optim.py guards against drift/leakage).
+#   Gemma arms: body.embed_tokens, body.embed_tokens_per_layer (PLE), mlm_head.
+#   ESMC arm:   embed, sequence_head.
+def _excluded_param_ids(model) -> set:
+    excl = set()
+    body = getattr(model, "body", None)
+    pairs = ((body, "embed_tokens"),
+             (body, "embed_tokens_per_layer"),
+             (model, "mlm_head"),
+             (model, "embed"),
+             (model, "sequence_head"))
+    for owner, name in pairs:
+        mod = getattr(owner, name, None) if owner is not None else None
+        if mod is not None:
+            for p in mod.parameters():
+                excl.add(id(p))
+    return excl
+
+
+def split_param_groups(model):
+    """Return (muon_params, adamw_2d, adamw_1d) by the name/identity rule above.
+    muon = 2D params NOT in the exclude set; adamw_2d = excluded 2D (embeddings/PLE/heads);
+    adamw_1d = everything ndim<2 (norms/biases/scalars)."""
+    excl = _excluded_param_ids(model)
+    muon, adamw_2d, adamw_1d = [], [], []
+    for p in model.parameters():
+        if not p.requires_grad:
+            continue
+        if p.ndim == 2 and id(p) not in excl:
+            muon.append(p)
+        elif p.ndim >= 2:                # excluded 2D: embeddings / PLE / output head
+            adamw_2d.append(p)
+        else:                             # ndim < 2: norms, biases, scalars
+            adamw_1d.append(p)
+    n_req = sum(1 for p in model.parameters() if p.requires_grad)
+    assert len(muon) + len(adamw_2d) + len(adamw_1d) == n_req, (
+        "param split lost params: a module may have been renamed so embeddings leaked into Muon")
+    return muon, adamw_2d, adamw_1d
+
+
+def build_optimizers(model, cfg):
+    """Build the optimizer(s) for `model` from `cfg`. Returns (optimizers: list, set_lr_mult).
+
+    cfg attributes used: optimizer ('adamw'|'muon'), lr, weight_decay, and (muon only) muon_lr,
+    adamw_lr, muon_momentum, muon_ns_steps. set_lr_mult(mult) scales every group's lr by `mult`
+    off its recorded base_lr (the shared WSD schedule multiplier).
+    """
+    if cfg.optimizer == "adamw":
+        # Old base / ablation: a single AdamW over ALL params (fully reproducible).
+        optimizers = [torch.optim.AdamW(model.parameters(), lr=cfg.lr, betas=(0.9, 0.95),
+                                        weight_decay=cfg.weight_decay)]
+    elif cfg.optimizer == "muon":
+        muon_p, adamw_2d, adamw_1d = split_param_groups(model)
+        assert muon_p, "no 2D body matrices found for Muon — param split is wrong for this arm"
+        muon = torch.optim.Muon(
+            muon_p, lr=cfg.muon_lr, momentum=cfg.muon_momentum, nesterov=True,
+            weight_decay=cfg.weight_decay, ns_steps=cfg.muon_ns_steps, adjust_lr_fn="original")
+        adamw = torch.optim.AdamW(
+            [dict(params=adamw_2d, lr=cfg.adamw_lr, weight_decay=cfg.weight_decay),
+             dict(params=adamw_1d, lr=cfg.adamw_lr, weight_decay=0.0)],
+            betas=(0.9, 0.95), eps=1e-8)
+        optimizers = [muon, adamw]
+    else:
+        raise ValueError(f"unknown optimizer '{cfg.optimizer}' (expected 'adamw' or 'muon')")
+
+    for opt in optimizers:                 # record base lr for the shared WSD multiplier
+        for g in opt.param_groups:
+            g["base_lr"] = g["lr"]
+
+    def set_lr_mult(mult: float):
+        for opt in optimizers:
+            for g in opt.param_groups:
+                g["lr"] = g["base_lr"] * mult
+
+    return optimizers, set_lr_mult
