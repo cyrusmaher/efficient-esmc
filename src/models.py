@@ -92,22 +92,30 @@ ESMC_CONFIGS = {
 # Param-match guardrail
 # ----------------------------------------------------------------------------------------
 def body_param_count(model: nn.Module) -> int:
-    """Non-embedding BODY param count of a GemmaProteinMLM (the matched metric).
+    """Non-embedding BODY param count (the matched metric, and N for the 6ND FLOPs axis).
 
-    BODY = all params MINUS the vocab-indexed tensors: the token embedding
-    (`body.embed_tokens`), the Per-Layer-Embeddings (`body.embed_tokens_per_layer`),
-    and the untied MLM head (`mlm_head`). The 64-token protein vocab makes these
-    negligible vs the body, but excluding them is what makes Arm-2 vs Arm-3 apples-to-
-    apples (see module docstring). Missing the E2B quirks (num_kv_shared_layers /
-    use_double_wide_mlp / layer_types) once gave a 1.323B vs 1.877B (42%) mismatch —
-    this counter + check_param_match below is the guard against that recurring.
+    BODY = all params MINUS the vocab-indexed tensors. Handles every arm:
+      * Gemma (GemmaProteinMLM / GemmaLetterMLM): the token embedding
+        (`body.embed_tokens`), the Per-Layer-Embeddings (`body.embed_tokens_per_layer`),
+        and the untied MLM head (`mlm_head`). `body` is the text backbone (a `.body`
+        property on both wrappers), so this also correctly strips gemma-letter's full
+        262144-vocab embedding + PLE (~2.75B).
+      * ESMC: the token embedding (`embed`) and the RegressionHead output (`sequence_head`).
+    The protein arms' 64-token vocab makes these negligible vs the body, but excluding them
+    is what makes Arm-2 vs Arm-3 apples-to-apples (see module docstring) AND what makes the
+    dashboard FLOPs axis comparable across arms (embedding lookups are gathers, ~0 FLOPs).
+    `getattr` guards mean each arm only matches its own field names. Missing the E2B quirks
+    (num_kv_shared_layers / use_double_wide_mlp / layer_types) once gave a 1.323B vs 1.877B
+    (42%) mismatch — this counter + check_param_match below is the guard against that.
     """
     total = sum(p.numel() for p in model.parameters())
     excluded = 0
     body = getattr(model, "body", None)
     for attr_owner, name in ((body, "embed_tokens"),
                              (body, "embed_tokens_per_layer"),
-                             (model, "mlm_head")):
+                             (model, "mlm_head"),
+                             (model, "embed"),           # ESMC token embedding (nn.Embedding)
+                             (model, "sequence_head")):  # ESMC output head (RegressionHead)
         mod = getattr(attr_owner, name, None) if attr_owner is not None else None
         if mod is not None:
             excluded += sum(p.numel() for p in mod.parameters())
