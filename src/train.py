@@ -127,11 +127,17 @@ def main():
     p.add_argument("--data", default="/home/cyrus/data/protein/uniref/uniref50.fasta.gz",
                    help="streaming loader: a UniRef .fasta.gz; packed loader: the <prefix> "
                         "of the .bin/.idx written by prepare_uniref.py.")
-    p.add_argument("--loader", default="streaming", choices=["streaming", "packed"],
+    p.add_argument("--loader", default="streaming", choices=["streaming", "packed", "clustered"],
                    help="'streaming' = data.py (right-padded, file order); 'packed' = "
-                        "data_packed.py (shuffled, packed fixed-len blocks; for the 2B run). "
-                        "Both arms get IDENTICAL batches; packed emits integer seq_id and the "
-                        "factory routes it to ESMC.sequence_id / Gemma's 4D block mask.")
+                        "data_packed.py (i.i.d. shuffled, packed fixed-len blocks; the 2B base); "
+                        "'clustered' = data_clustered.py balanced-diversity (sample C clusters x M "
+                        "UniRef90 members; needs --data <prefix> + <prefix>.cluster_*.npy). "
+                        "All emit integer seq_id -> ESMC.sequence_id / Gemma's 4D block mask.")
+    p.add_argument("--members_per_cluster", type=int, default=8,
+                   help="clustered loader: M members drawn per sampled UniRef50 cluster (homolog set).")
+    p.add_argument("--min_members", type=int, default=None,
+                   help="clustered loader: a cluster is eligible if it has >= max(M, this) members "
+                        "(default = M, so members are drawn without replacement).")
     p.add_argument("--attn_impl", default="eager",
                    choices=["eager", "sdpa", "flash_attention_2"],
                    help="Gemma attention backend. 'eager' for smoke/correctness; "
@@ -238,13 +244,14 @@ def main():
     # we re-seed it (below) so it draws fresh, statistically-equivalent samples.
     start_step, tokens_seen = 0, 0
     if cfg.resume:
-        # The reseed-on-resume trick is ONLY valid for the packed loader, which samples
-        # i.i.d. WITH REPLACEMENT (no position). The streaming loader is FILE-ORDERED, so a
-        # reseed would just remask the SAME initial batches while labelling them as later
-        # steps — replaying the prefix. Reject it rather than silently corrupt the schedule.
-        if cfg.loader != "packed":
+        # The reseed-on-resume trick is valid for the packed AND clustered loaders, which both
+        # sample i.i.d. WITH REPLACEMENT (no position — packed over sequences, clustered over
+        # clusters then members). The streaming loader is FILE-ORDERED, so a reseed would just
+        # remask the SAME initial batches while labelling them as later steps — replaying the
+        # prefix. Reject only streaming rather than silently corrupt the schedule.
+        if cfg.loader not in ("packed", "clustered"):
             raise SystemExit(
-                "--resume requires --loader packed (i.i.d. with-replacement sampling). The "
+                "--resume requires --loader packed or clustered (i.i.d. with-replacement). The "
                 "streaming loader is file-ordered; resuming it would replay the corpus prefix.")
         ckpt = torch.load(cfg.resume, map_location=device)
         # A Muon run cannot continue an AdamW checkpoint (or vice-versa): the optimizer state
@@ -292,6 +299,19 @@ def main():
         loader = make_packed_loader(cfg.data, batch_size=cfg.batch_size, max_len=cfg.max_len,
                                     mask_rate=cfg.mask_rate, seed=loader_seed,
                                     num_workers=cfg.num_workers)
+    elif cfg.loader == "clustered":
+        # Balanced-diversity: sample C clusters x M members from <data>.cluster_*.npy over the
+        # <data>.bin/.idx UniRef90 store (built by src/prepare_clustered.py). Same masking/packing
+        # /seq_id as packed; only the sampling differs (clean comparison vs --loader packed).
+        import numpy as _np  # noqa: E402
+        from data_clustered import make_clustered_loader  # noqa: E402
+        coff = _np.load(cfg.data + ".cluster_offsets.npy")
+        cmem = _np.load(cfg.data + ".cluster_members.npy")
+        loader = make_clustered_loader(
+            cfg.data, coff, cmem, batch_size=cfg.batch_size,
+            members_per_cluster=cfg.members_per_cluster, min_members=cfg.min_members,
+            max_len=cfg.max_len, mask_rate=cfg.mask_rate, seed=loader_seed,
+            num_workers=cfg.num_workers)
     else:
         data_cfg = MLMConfig(fasta_path=cfg.data, max_len=cfg.max_len, mask_rate=cfg.mask_rate,
                              seed=loader_seed)

@@ -49,9 +49,11 @@ residues* as a second framing — 30% gets ~2× supervision per token for free).
 - **A0 = 15% 80/10/10** (= base; reuse, don't re-run) — CONTROL
 - **A30 = 30% 80/10/10** — HEADLINE
 - **A30-mask = 30% pure-[MASK]** — companion (isolates the 80/10/10 corruption tax; proteins' ~20-AA
-  vocab makes random-replacement noisier)
+  vocab makes random-replacement noisier). **NOT YET RUNNABLE**: needs a mask-corruption-strategy
+  flag (pure-[MASK] vs 80/10/10) in `data.mask_tokens` + the loaders — TODO below.
 - **A40 = 40%** — brackets the optimum; **A25** only if 30% & 40% both beat 15% and 40%≥30%
-- **S = scheduled 30%→15%** — second-order, only after fixed-30% shows signal
+- **S = scheduled 30%→15%** — second-order, only after fixed-30% shows signal. **NOT YET RUNNABLE**:
+  needs a mask-rate schedule knob (step-dependent rate) in the loader — TODO below.
 - Run the `{15, 30, 40}` arc first; ≤4 rate points total. (Protein optimum vs NLP's ~40% is genuinely
   uncertain — the lower-entropy vocab could push it either way; the bracket resolves it.)
 
@@ -80,8 +82,14 @@ cluster design — not a full 2D grid. Bridges toward the homolog-attention (CHA
 3. **Family 2 arc** ({15, 30, 40}); A25 / scheduled only if warranted.
 4. **Interaction bridge** (2×2 at the winners).
 
-## Status (code ready)
-- `src/data_clustered.py` — `ClusteredPackedMLM` + `make_clustered_loader` (tested).
-- `src/prepare_clustered.py` — parquet → store + CSR builder (tested; validated on a real shard).
-- TODO before Family 1 launch: a `--loader clustered` path in `train.py` (wire the CSR + M flags),
-  and the disjoint held-out PPPL shard for Family 2.
+## Status (code)
+- `src/data_clustered.py` — `ClusteredPackedMLM` + `make_clustered_loader` (tested). ✅
+- `src/prepare_clustered.py` — parquet → store + CSR builder (tested; validated on a real shard). ✅
+- `train.py --loader clustered` (+ `--members_per_cluster`, `--min_members`) — wired. ✅
+- **Family 1 runnable** once the full cluster index finishes building (then a GPU smoke of
+  `--loader clustered`, and check the ≥M family-survival counts).
+- **Family 2 — only the fixed-rate arms (15/30/40, via `--mask_rate`) are runnable now.** Still TODO:
+  - a **mask-corruption-strategy** flag (pure-`[MASK]` vs 80/10/10) in `data.mask_tokens` + loaders →
+    enables A30-mask;
+  - a **mask-rate schedule** knob (step-dependent rate) → enables the scheduled 30%→15% arm;
+  - a disjoint-cluster held-out **PPPL** eval shard.
