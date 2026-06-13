@@ -336,6 +336,39 @@ def _build_gemma_forward_fn(checkpoint: Optional[str], device: str):
     return forward_fn
 
 
+def _build_gemma_letter_forward_fn(checkpoint: Optional[str], device: str,
+                                   size: str = "matched-small"):
+    """Arm 4 ('gemma-letter', env `ml`). The model keeps the FULL pretrained Gemma over the
+    262144 NLP vocab and remaps its logits to the 64-wide protein layout internally, so its
+    forward already matches the (input_ids, attention_mask) -> (B,T,64) scorer interface.
+
+    NOTE: train.py does not currently persist a checkpoint, so the canonical arm-4 eval is the
+    in-memory pass run at the end of training (forward_fn is reused directly). This standalone
+    builder exists for parity: with no checkpoint it builds the small random harness model
+    (`build_model('gemma-letter','matched-small')`); with a checkpoint it reconstructs the
+    GemmaLetterMLM at `size` and overwrites with the trained weights."""
+    import models_gemma as mg
+    from models import build_model
+
+    if checkpoint:
+        # Rebuild the arm-4 architecture at the requested scale, then load trained weights.
+        # matched-e2b reconstructs the full pretrained E2B (the trained state_dict overwrites it).
+        model, _fwd, _meta = build_model("gemma-letter", size, device)
+        ckpt = torch.load(checkpoint, map_location=device)
+        state = ckpt["model"] if isinstance(ckpt, dict) and "model" in ckpt else ckpt
+        model.load_state_dict(state)
+    else:
+        model, _fwd, _meta = build_model("gemma-letter", "matched-small", device)
+
+    model = model.to(device).eval()
+
+    @torch.no_grad()
+    def forward_fn(input_ids, attention_mask):
+        return model(input_ids, attention_mask)
+
+    return forward_fn
+
+
 def _build_esmc_forward_fn(checkpoint: Optional[str], device: str, size: str = "matched-small"):
     """ESMC arm (env `protein-esm`; `esm` imported lazily so the Gemma CLI path stays usable
     in `ml`). Builds the ESMC model at `size`, optionally loads a checkpoint state_dict, and
@@ -366,28 +399,32 @@ def _build_forward_fn(checkpoint: Optional[str], device: str,
                       arm: str = "gemma", size: str = "matched-small"):
     """Return an (input_ids, attention_mask) -> logits forward_fn for the requested arm.
 
-    arm: 'gemma' (default; GemmaProteinMLM, env `ml`) or 'esmc' (env `protein-esm`). Both arms
-    are first-class: a checkpoint from either `train.py --arm ...` can be scored here, given the
-    matching env. Their state_dict keys differ (ESMC `sequence_head` vs Gemma `mlm_head`), so the
-    arm MUST be selected explicitly — there is no auto-detection across the two model classes.
+    arm: 'gemma' (default; GemmaProteinMLM, env `ml`), 'gemma-letter' (arm 4, GemmaLetterMLM,
+    env `ml`) or 'esmc' (env `protein-esm`). All arms are first-class: a checkpoint from any
+    `train.py --arm ...` can be scored here, given the matching env. Their state_dict keys differ
+    (ESMC `sequence_head` vs Gemma `mlm_head` vs gemma-letter's full `lm.*`), so the arm MUST be
+    selected explicitly — there is no auto-detection across the model classes.
     """
     if arm == "esmc":
         return _build_esmc_forward_fn(checkpoint, device, size=size)
+    if arm == "gemma-letter":
+        return _build_gemma_letter_forward_fn(checkpoint, device, size=size)
     if arm in ("gemma", "gemma-scratch", "gemma-pretrained"):
         return _build_gemma_forward_fn(checkpoint, device)
-    raise ValueError(f"unknown arm '{arm}' (expected 'gemma' or 'esmc')")
+    raise ValueError(
+        f"unknown arm '{arm}' (expected 'gemma', 'gemma-letter', or 'esmc')")
 
 
 def main():
     ap = argparse.ArgumentParser(description="ProteinGym substitution variant-effect eval")
     ap.add_argument("--assays", type=int, default=None, help="limit number of assays")
     ap.add_argument("--mode", choices=["masked", "wt"], default="masked")
-    ap.add_argument("--arm", choices=["gemma", "esmc"], default="gemma",
-                    help="model family of --checkpoint. 'gemma' (env ml) or 'esmc' "
-                         "(env protein-esm). State_dict keys differ, so this is explicit.")
+    ap.add_argument("--arm", choices=["gemma", "gemma-letter", "esmc"], default="gemma",
+                    help="model family of --checkpoint. 'gemma' (env ml), 'gemma-letter' (arm 4, "
+                         "env ml) or 'esmc' (env protein-esm). State_dict keys differ, so explicit.")
     ap.add_argument("--size", choices=["matched-small", "matched-e2b"], default="matched-small",
-                    help="ESMC arm only: config tier used to instantiate the model before "
-                         "loading the checkpoint.")
+                    help="ESMC + gemma-letter arms: config tier used to instantiate the model "
+                         "before loading the checkpoint.")
     ap.add_argument("--checkpoint", type=str, default=None,
                     help="model checkpoint; if omitted a small random model is built")
     ap.add_argument("--batch-size", type=int, default=32)
