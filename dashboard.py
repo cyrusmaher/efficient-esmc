@@ -702,7 +702,6 @@ function drawChart(){
     .map(r => {
       const raw = (useTok ? r.curve_tok : r.curve);
       let pts = smooth ? smoothCurve(raw) : raw.map(p => ({x: p[0], y: p[1]}));
-      for (const p of pts){ if (p.y < ymin) ymin = p.y; if (p.y > ymax) ymax = p.y; }  // y-range from ALL points
       if (xtype === "logarithmic") pts = pts.filter(p => p.x > 0);  // log can't plot x=0 (step 0)
       return {
         label: r.run_id, data: pts,
@@ -710,6 +709,27 @@ function drawChart(){
         borderWidth: 2, pointRadius: 0, tension: .15,
       };
     });
+  // y-axis range EXCLUDES the first Y_MIN_STEP steps so the warmup/transient spike (e.g.
+  // gemma-pretrained starts ~20 nats before its re-init I/O aligns) doesn't compress the
+  // converged region. Computed from the STEP-based curve (loss is identical across x-modes)
+  // with the same smoothing that's drawn, so it's correct in both step and tokens views.
+  // The curves still DRAW their early points; they simply clip off the top of the axis.
+  const Y_MIN_STEP = 1000;
+  for (const r of lastRuns){
+    const base = r.curve;                       // [[step, loss], ...] (always step-indexed)
+    if (!base || !base.length) continue;
+    const sm = smooth ? smoothCurve(base) : base.map(p => ({x: p[0], y: p[1]}));
+    for (const p of sm){
+      if (p.x >= Y_MIN_STEP){ if (p.y < ymin) ymin = p.y; if (p.y > ymax) ymax = p.y; }
+    }
+  }
+  // Fallback: if every shown run is shorter than Y_MIN_STEP, use all points so the axis
+  // isn't empty (otherwise ymin/ymax stay Infinity and the y-scale auto-fits unpredictably).
+  if (!isFinite(ymin)){
+    for (const r of lastRuns){
+      for (const p of (r.curve || [])){ if (p[1] < ymin) ymin = p[1]; if (p[1] > ymax) ymax = p[1]; }
+    }
+  }
   // Forecast overlays (STEP mode only — the forecast lives in step-space):
   //   (1) the regression line drawn through EXACTLY the points it was fit on
   //       [first_step(=warmup).. last_step] — long-dash, so you can see it does NOT
@@ -747,8 +767,9 @@ function drawChart(){
     }
   }
   document.getElementById("noruns").style.display = datasets.length ? "none" : "block";
-  // Pin y to the full data range (computed BEFORE the log x>0 filter) so toggling step/tokens
-  // or linear/log never rescales the loss axis just because a point dropped off the x-axis.
+  // Pin y to the post-warmup data range (step >= Y_MIN_STEP, computed above independent of the
+  // log x>0 filter and x-mode) so toggling step/tokens or linear/log never rescales the loss
+  // axis, and the early spike never compresses it.
   const pad = (isFinite(ymax - ymin) && ymax > ymin) ? (ymax - ymin) * 0.05 : 0.1;
   const ylo = isFinite(ymin) ? ymin - pad : undefined;
   const yhi = isFinite(ymax) ? ymax + pad : undefined;
