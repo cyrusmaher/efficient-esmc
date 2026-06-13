@@ -132,9 +132,16 @@ def check_param_match(body_a: nn.Module, body_b: nn.Module, tol: float = 0.05) -
 
 
 def _meta_for(arm: str, size: str, model: nn.Module, extra: dict | None = None) -> dict:
-    """Lightweight, JSON-serialisable description of the built model for run logs."""
+    """Lightweight, JSON-serialisable description of the built model for run logs.
+
+    `n_params_body` = the NON-EMBEDDING (body) param count (body_param_count): this is the N
+    in the 6ND training-FLOPs estimate (token-embedding/PLE lookups are gathers, ~0 FLOPs).
+    For the tiny-vocab arms it ~= n_params, but for gemma-letter (full 262144 NLP vocab,
+    ~2.75B embedding params) it is materially smaller, so a FLOPs axis must use this, not total.
+    """
     n_params = sum(p.numel() for p in model.parameters())
-    meta = {"arm": arm, "size": size, "n_params": n_params}
+    meta = {"arm": arm, "size": size, "n_params": n_params,
+            "n_params_body": body_param_count(model)}
     if extra:
         meta.update(extra)
     return meta

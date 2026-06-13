@@ -141,6 +141,9 @@ def load_runs():
 
         curve = [[m.get("step"), m.get("loss")] for m in sampled if _ok(m, "step") and _ok(m, "loss")]
         curve_tok = [[m.get("tokens"), m.get("loss")] for m in sampled if _ok(m, "tokens") and _ok(m, "loss")]
+        # wall-clock curve (seconds): the axis where a throughput win (e.g. fp8) actually shows,
+        # since 6ND FLOPs are precision-independent. Client derives the FLOPs axis from curve_tok.
+        curve_wall = [[m.get("wall_s"), m.get("loss")] for m in sampled if _ok(m, "wall_s") and _ok(m, "loss")]
         latest = metrics[-1] if metrics else {}
         losses = [m["loss"] for m in metrics if isinstance(m.get("loss"), (int, float))]
         best_loss = min(losses) if losses else None
@@ -180,6 +183,7 @@ def load_runs():
             "arm": arm,
             "model": meta.get("model", "-"),
             "n_params": meta.get("n_params"),
+            "n_params_body": meta.get("n_params_body"),  # non-embedding N for the FLOPs axis
             "status": status,
             "data": meta.get("data", "-"),
             "color": ARM_COLORS.get(arm, DEFAULT_COLOR),
@@ -192,6 +196,7 @@ def load_runs():
             "n_metrics": len(metrics),
             "curve": curve,
             "curve_tok": curve_tok,
+            "curve_wall": curve_wall,
             "forecast": forecast,
         })
     # Hide tiny smoke/validation runs (9M-55M) and aborted run-checks; show only the real
@@ -456,7 +461,7 @@ PAGE = r"""<!DOCTYPE html>
       <h2 style="margin-top:.2em;">Training runs &mdash; loss
         <span class="muted" style="font-weight:400;font-size:.7em;">vs</span>
         <span id="xtoggle">
-          <button class="xbtn on" data-x="step">step</button><button class="xbtn" data-x="tokens">tokens</button>
+          <button class="xbtn on" data-x="step">step</button><button class="xbtn" data-x="tokens">tokens</button><button class="xbtn" data-x="flops">FLOPs</button><button class="xbtn" data-x="wall">wall</button>
         </span>
         <span class="muted" style="font-weight:400;font-size:.7em;">&nbsp; x-scale</span>
         <span id="xstoggle">
@@ -556,9 +561,23 @@ function fmtTok(n){
   return ""+n;
 }
 function fmtRho(x){ return (x==null) ? "<span class='muted'>—</span>" : Number(x).toFixed(3); }
+function humanFlops(v){  // 4.45e18 -> "4.5E" (EFLOP); keeps axis labels short
+  if (!isFinite(v) || v <= 0) return v;
+  for (const [s, p] of [[1e18,"E"],[1e15,"P"],[1e12,"T"],[1e9,"G"],[1e6,"M"]]){
+    if (v >= s) return (v/s).toFixed(1) + p;
+  }
+  return "" + v;
+}
+function humanTime(v){  // seconds -> "11.3h" / "12m"
+  if (!isFinite(v)) return v;
+  if (v >= 3600) return (v/3600).toFixed(1) + "h";
+  if (v >= 60) return (v/60).toFixed(0) + "m";
+  return v.toFixed(0) + "s";
+}
+function fmtXTick(v){ return xmode === "flops" ? humanFlops(v) : xmode === "wall" ? humanTime(v) : v; }
 
 let lastRuns = [];
-let xmode = "step";   // "step" | "tokens"
+let xmode = "step";   // "step" | "tokens" | "flops" | "wall"
 let xscale = "linear"; // x-axis scale: "linear" | "log" (log reveals the power-law tail)
 let smooth = true;     // centered moving-average smoothing: denoise without lag
 
@@ -693,14 +712,30 @@ function fcLine(f, x0, x1, n){  // sample y = a + b*log10(x) so the line is corr
   }
   return out;
 }
+// Raw [[x, y], ...] for the current x-axis mode. step/tokens/wall come straight from the
+// server curves; FLOPs is the 6*N*D scaling-law estimate with N = NON-EMBEDDING (body) params
+// (n_params_body; token-embedding/PLE lookups are gathers, ~0 FLOPs). Using body params keeps
+// the FLOPs axis apples-to-apples across arms incl. gemma-letter (full 262144 vocab, ~2.75B
+// embeddings) — total params would overcount it ~2.5x. Falls back to total for older runs
+// whose meta predates n_params_body (tiny-vocab arms, where body ~= total anyway). FLOPs is
+// precision-INDEPENDENT (an fp8-vs-bf16 win shows on the 'wall' axis, not here).
+function curveFor(r){
+  if (xmode === "tokens") return r.curve_tok || [];
+  if (xmode === "wall")   return r.curve_wall || [];
+  if (xmode === "flops"){
+    const N = r.n_params_body || r.n_params || 0;
+    return (r.curve_tok || []).map(p => [6 * N * p[0], p[1]]);
+  }
+  return r.curve || [];  // step
+}
+const X_LABEL = {step: "step", tokens: "tokens", flops: "training FLOPs (6·N·D)", wall: "wall-clock (s)"};
 function drawChart(){
-  const useTok = xmode === "tokens";
   const xtype = (xscale === "log") ? "logarithmic" : "linear";
   let ymin = Infinity, ymax = -Infinity;
   let datasets = lastRuns
-    .filter(r => (useTok ? r.curve_tok : r.curve).length)
+    .filter(r => curveFor(r).length)
     .map(r => {
-      const raw = (useTok ? r.curve_tok : r.curve);
+      const raw = curveFor(r);
       let pts = smooth ? smoothCurve(raw) : raw.map(p => ({x: p[0], y: p[1]}));
       if (xtype === "logarithmic") pts = pts.filter(p => p.x > 0);  // log can't plot x=0 (step 0)
       return {
@@ -738,7 +773,9 @@ function drawChart(){
   //   (3) a vertical HAC 95% CI error bar at 250k.
   // Each segment is sampled from y = a + b*log10(step) so it is correct on BOTH the
   // linear and log x-axes (a straight line only on log-x). Tagged "__fc__" -> off-legend.
-  if (!useTok){
+  // STEP axis only: the forecast is fit in step-space; on tokens/FLOPs/wall axes the curves
+  // are shown without the overlay (the forecast TABLE still reports L@250k steps regardless).
+  if (xmode === "step"){
     for (const r of lastRuns){
       const f = r.forecast;
       if (!f || !(f.first_step > 0) || !(f.last_step > f.first_step)) continue;
@@ -780,8 +817,8 @@ function drawChart(){
       options: {
         animation: false, maintainAspectRatio: false,
         scales: {
-          x: { type: xtype, title:{display:true,text:xmode,color:"#9aa3b2"},
-               ticks:{color:"#9aa3b2"}, grid:{color:"#23272f"} },
+          x: { type: xtype, title:{display:true,text:(X_LABEL[xmode]||xmode),color:"#9aa3b2"},
+               ticks:{color:"#9aa3b2", callback: fmtXTick}, grid:{color:"#23272f"} },
           y: { type:"linear", min: ylo, max: yhi,
                title:{display:true,text:"loss (nats)",color:"#9aa3b2"},
                ticks:{color:"#9aa3b2"}, grid:{color:"#23272f"} }
@@ -792,7 +829,7 @@ function drawChart(){
     });
   } else {
     chart.data.datasets = datasets;
-    chart.options.scales.x.title.text = xmode;
+    chart.options.scales.x.title.text = (X_LABEL[xmode] || xmode);
     chart.options.scales.x.type = xtype;
     chart.options.scales.y.min = ylo;
     chart.options.scales.y.max = yhi;

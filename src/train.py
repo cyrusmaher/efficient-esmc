@@ -176,7 +176,7 @@ def main():
     run_id = f"{cfg.arm}-{int(time.time())}"
     # config fields = the model's config (minus arm/size/n_params/model) + run hyperparams.
     config_fields = {k: v for k, v in model_meta.items()
-                     if k not in ("arm", "size", "n_params", "model")}
+                     if k not in ("arm", "size", "n_params", "n_params_body", "model")}
     config_fields.update({
         "size": cfg.size, "batch_size": cfg.batch_size, "max_len": cfg.max_len,
         "mask_rate": cfg.mask_rate, "steps": cfg.steps, "warmup": cfg.warmup,
@@ -188,6 +188,7 @@ def main():
         "arm": cfg.arm,
         "model": model_meta.get("model"),
         "n_params": n_params,
+        "n_params_body": model_meta.get("n_params_body"),  # non-embedding N for the FLOPs axis
         "config": config_fields,
         "data": cfg.data,
         "status": "running",
