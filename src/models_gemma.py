@@ -283,11 +283,21 @@ class GemmaProteinMLM(nn.Module):
     def from_pretrained(cls, repo: str = HF_E4B_REPO,
                         config: Gemma4TextConfig | None = None,
                         attn_impl: str = "eager",
+                        letter_init: bool = False,
                         **hf_kwargs) -> "GemmaProteinMLM":
         """Arm 3: load the released Gemma4-E4B TEXT backbone, then swap in fresh
         protein I/O (token embedding + Per-Layer Embeddings + MLM head), LLM2Vec-style.
         The body weights (attention, MLP, norms, RoPE, PLE projection) are pretrained;
         only the vocab-indexed tensors are random -> **body-transfer** (METHODS sec. 2).
+
+        `letter_init=True` is ARM 4 (matched-params, letter-init): SAME 64-token-vocab
+        architecture and trainable-param count as arm 3, but instead of randomly initing the
+        protein embedding/PLE/head rows, SEED each from the PRETRAINED Gemma row of the token
+        that protein symbol maps to (amino acid -> its single-char letter piece, specials ->
+        Gemma specials; see PROTEIN_TO_GEMMA). This isolates 'pretrained-letter init vs random
+        init' (arm 3) at identical params — the ~262k unused NLP rows are simply dropped, not
+        carried as dead weight. Functionally equivalent on the used rows to keeping the full
+        262k embedding, but param-matched to arms 1-3 (and it fits at batch 12).
 
         This downloads ~8GB on first call. The config path is validated cheaply via
         `from_pretrained_config_only` for tests.
@@ -343,11 +353,56 @@ class GemmaProteinMLM(nn.Module):
             f"and the Arm2/Arm3 param match would silently break."
         )
         self.body = body
+        # For arm 4 (letter_init), capture the PRETRAINED full-vocab embedding + PLE BEFORE
+        # _init_io() replaces them, so we can seed the protein rows from the letter rows.
+        pre_embed = pre_ple = None
+        if letter_init:
+            pre_embed = self.body.embed_tokens.weight.detach().clone()
+            pre_ple = self.body.embed_tokens_per_layer.weight.detach().clone()
         # _init_io() rebuilds BOTH the 262k token embedding AND the 262k-vocab
         # Per-Layer Embeddings (~2.75B params) for the 64-token protein vocab, and
         # sets config.vocab_size_per_layer_input = 64. Without the PLE rebuild Arm 3
         # would keep the huge NLP PLE table -> breaks body-transfer + the param match.
         self._init_io()
+        if letter_init:
+            self._seed_io_from_letters(pre_embed, pre_ple, repo=repo)
+        return self
+
+    def _seed_io_from_letters(self, pre_embed, pre_ple, repo: str = "google/gemma-4-E2B",
+                              tokenizer=None):
+        """Arm 4: overwrite the freshly-built protein I/O rows with the PRETRAINED Gemma rows
+        of the token each protein symbol maps to (PROTEIN_TO_GEMMA: AA -> its single-char
+        letter piece, specials -> Gemma specials, separators -> their pieces). Seeds the input
+        embedding, the Per-Layer-Embeddings, AND the MLM head (tied-style: a token's output
+        projection = its input embedding). Only the 33 real protein-vocab rows are seeded;
+        unused padded rows (33..63) keep their init. `pre_embed`/`pre_ple` are the full
+        NLP-vocab tables captured before _init_io rebuilt the protein I/O.
+        """
+        import os as _os, sys as _sys
+        _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+        import data
+        if tokenizer is None:
+            from transformers import AutoTokenizer
+            tokenizer = AutoTokenizer.from_pretrained(repo)
+        p2g, _is_aa = build_protein_to_gemma(tokenizer=tokenizer)
+        ie = self.body.embed_tokens.weight                 # (64, hidden)
+        ip = self.body.embed_tokens_per_layer.weight        # (64, num_layers * ple_dim)
+        ih = self.mlm_head.weight                           # (64, hidden)
+        V = pre_embed.shape[0]
+        seeded = 0
+        with torch.no_grad():
+            for pid in range(len(data.VOCAB)):             # 33 real tokens; 33..63 stay as-is
+                gid = p2g[pid]
+                if gid is None or not (0 <= gid < V):
+                    continue
+                e = pre_embed[gid].to(device=ie.device, dtype=ie.dtype)
+                ie[pid].copy_(e)
+                ih[pid].copy_(e)                            # head row = letter embedding (tied-style)
+                ip[pid].copy_(pre_ple[gid].to(device=ip.device, dtype=ip.dtype))
+                seeded += 1
+        assert seeded >= 25, (
+            f"letter-init seeded only {seeded} rows (<25 amino acids); PROTEIN_TO_GEMMA or the "
+            f"pretrained vocab range is wrong.")
         return self
 
     @classmethod

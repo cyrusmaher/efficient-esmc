@@ -119,7 +119,8 @@ def lr_at(step: int, peak_lr: float, warmup: int, total: int, min_frac: float = 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--arm", default="gemma-scratch",
-                   choices=["esmc", "gemma-scratch", "gemma-pretrained", "gemma-letter"])
+                   choices=["esmc", "gemma-scratch", "gemma-pretrained",
+                            "gemma-letter", "gemma-letterinit"])
     p.add_argument("--size", default="matched-small",
                    choices=["matched-small", "matched-e2b"])
     p.add_argument("--data", default="/home/cyrus/data/protein/uniref/uniref50.fasta.gz",

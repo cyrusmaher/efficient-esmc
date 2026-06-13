@@ -187,9 +187,11 @@ def build_model(arm: str, size: str = "matched-small", device: str = "cuda",
         return _build_gemma_pretrained(size, device, attn_impl=attn_impl)
     if arm == "gemma-letter":
         return _build_gemma_letter(size, device, attn_impl=attn_impl)
+    if arm == "gemma-letterinit":
+        return _build_gemma_letterinit(size, device, attn_impl=attn_impl)
     raise ValueError(
         f"unknown arm '{arm}' (expected 'esmc', 'gemma-scratch', 'gemma-pretrained', "
-        f"or 'gemma-letter')"
+        f"'gemma-letter', or 'gemma-letterinit')"
     )
 
 
@@ -356,7 +358,53 @@ def _build_gemma_pretrained(size: str, device: str, attn_impl: str = "eager"):
 
 
 # ----------------------------------------------------------------------------------------
-# Arm 4: "gemma-letter" — maximal-transfer control (keep 100% of pretrained Gemma).
+# Arm 4 (chosen design): "gemma-letterinit" — matched-params LETTER-INIT transfer control.
+# ----------------------------------------------------------------------------------------
+# IDENTICAL architecture + trainable-param count to arm 3 (gemma-pretrained): pretrained body
+# + freshly-built 64-token protein I/O. The ONLY difference from arm 3 is the INITIALIZATION
+# of the protein embedding / PLE / MLM-head rows: instead of random, they are SEEDED from the
+# PRETRAINED Gemma rows of the token each protein symbol maps to (amino acid -> its single-char
+# letter piece, specials -> Gemma specials). So arm2(random body) -> arm3(pretrained body,
+# random I/O) -> arm4(pretrained body, pretrained-letter I/O) is a clean ladder at matched
+# params. (The full-vocab "gemma-letter" arm below carries ~262k dead embedding rows; this
+# is its param-matched, memory-feasible equivalent — fits batch 12 like arms 1-3.)
+def _build_gemma_letterinit(size: str, device: str, attn_impl: str = "eager"):
+    from models_gemma import GemmaProteinMLM
+    if size == "matched-small":
+        # CPU harness: letter-init needs the real pretrained embeddings, so the small path is
+        # random-body (forward-smoke only); the letter-seeding mechanism is unit-tested directly.
+        config = _gemma_config("matched-small")
+        model = GemmaProteinMLM.from_scratch(config, attn_impl=attn_impl).to(device)
+        model_name = "Gemma4TextModel (letterinit-path, matched-small: random body, no seeding)"
+        cfg = config
+    else:
+        # Real scale: load E2B body + build the 64-vocab protein I/O, then SEED its rows from
+        # the pretrained Gemma letter embeddings (letter_init=True). Downloads on first call.
+        model = GemmaProteinMLM.from_pretrained(HF_E2B_REPO, attn_impl=attn_impl,
+                                                letter_init=True).to(device)
+        model_name = f"Gemma4TextModel (pretrained {HF_E2B_REPO}, letter-init I/O)"
+        cfg = model.config
+
+    def forward_fn(batch):
+        if "seq_id" in batch:
+            return model(batch["input_ids"], seq_id=batch["seq_id"])
+        return model(batch["input_ids"], batch["attention_mask"])
+
+    meta = _meta_for("gemma-letterinit", size, model, {
+        "model": model_name,
+        "hidden_size": cfg.hidden_size,
+        "num_hidden_layers": cfg.num_hidden_layers,
+        "num_attention_heads": cfg.num_attention_heads,
+        "num_key_value_heads": cfg.num_key_value_heads,
+        "head_dim": cfg.head_dim,
+        "is_causal": cfg.is_causal,
+    })
+    return model, forward_fn, meta
+
+
+# ----------------------------------------------------------------------------------------
+# (Superseded) "gemma-letter" — maximal-transfer control (keep 100% of pretrained Gemma).
+# Kept for reference; the chosen arm-4 design is the matched-params "gemma-letterinit" above.
 # ----------------------------------------------------------------------------------------
 # Unlike arm 3 (gemma-pretrained), this arm keeps the FULL pretrained Gemma-4-E2B: NLP
 # letter-embeddings, Per-Layer-Embeddings, AND the TIED LM head over the full 262144 NLP
