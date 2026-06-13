@@ -35,6 +35,44 @@ pretrained weights). Gemma 4 does clean bidirectional MLM via `config.is_causal=
 
 Arms 2 and 3 share identical code; they differ ONLY in initialization → clean isolation of Q2.
 
+### Arm 4 (gemma-letter, keep-everything) — maximal-transfer control
+A separate, curiosity-but-comparable control that pushes transfer to its limit. Where arm 3
+re-inits the token embedding + Per-Layer-Embeddings + adds a fresh MLM head (body-transfer),
+**arm 4 keeps 100% of the pretrained Gemma-4-E2B**: the body, the NLP **letter-embeddings**, the
+Per-Layer-Embeddings, AND the **tied LM head** over the full 262144-token NLP vocab. NOTHING is
+reinitialized. Only TWO things change vs the released LLM:
+- **objective:** bidirectional MLM (`config.is_causal=False`, same machinery as arms 2/3), and
+- **I/O convention:** protein sequences are fed **per-letter** — each amino acid is one Gemma
+  single-char token (`tokenizer.convert_tokens_to_ids("M")` etc.; all 20 AAs + ambiguity codes
+  are single tokens, ids ~236773–236953) — and **predictions are restricted to amino acids**.
+
+Mechanics (drop-in + loss-comparable):
+- *Input translation.* The existing 33-token packed/streaming dataloaders are reused **unchanged**.
+  A static `PROTEIN_TO_GEMMA` map (built over `data.VOCAB`) translates each protein-vocab id to a
+  Gemma id on-device: the five ESMC specials → Gemma specials (`<cls>`→`<bos>`2, `<pad>`→0,
+  `<eos>`→1, `<unk>`→3, `<mask>`→4); every AA/ambiguity letter and the separators (. - |) → their
+  Gemma single-char piece id; anything with no single token → `<unk>`.
+- *Model.* The full pretrained `Gemma4ForCausalLM` runs bidirectionally over the **whole** 262144
+  vocab (tied head intact), producing `(B,T,262144)` logits. Packing isolation uses the same 4D
+  block-diagonal mask from `seq_id` as the other Gemma arms (no cross-segment leak).
+- *Output remap ("clip to valid AAs").* The 262144-wide logits are **gathered** into a `(B,T,64)`
+  tensor laid out in the protein vocab (column *j* = the Gemma logit at `PROTEIN_TO_GEMMA[j]`), and
+  every non-AA column (separators, specials, padded 33..63) is forced to a large negative (−1e4).
+  The result is a 64-wide softmax over the **same 25-AA support** (20 standard + 5 ambiguity codes)
+  as every other arm, so the train-loop cross-entropy (labels = protein AA ids, `ignore_index=-100`)
+  and the ProteinGym masked-marginal scorer both work **UNCHANGED** and on directly comparable
+  numbers (loss ≈ ln(25) at random init).
+
+What it isolates: **keeping the pretrained NLP letter-embeddings (arm 4) vs re-initializing them
+(arm 3)** — the value of the model's native single-character embeddings as a protein prior. It is a
+*separate/curiosity* arm (not part of the matched-param Q1/Q2/Q3 grid: it keeps E2B's full
+embeddings/PLE/head rather than the protein-vocab versions), but its loss and variant scores live on
+the same scale, so it is read alongside the others. Factory: `build_model("gemma-letter", ...)`;
+`matched-e2b` loads the real pretrained E2B via `from_pretrained` (no embedding/head swap, vocab not
+shrunk), `matched-small` is a small random full-NLP-vocab Gemma for fast CPU mechanics tests.
+(Naming note: "arm 4" is overloaded — the LoRA Q3 probe above and this keep-everything control are
+distinct experiments that happen to share the index.)
+
 ## Critical decisions
 
 ### Objective / attention paradigm — LOCKED: bidirectional MLM for all

@@ -10,6 +10,14 @@ Arms (design locked 2026-06-12; base = Gemma 4, anchored at E2B ~2B):
   - "gemma-scratch"    : Gemma4-E2B architecture, random init, bidirectional MLM (Arm 2).
   - "gemma-pretrained" : Gemma4-E2B pretrained text backbone -> bidirectional MLM (Arm 3, LLM2Vec-style,
                          body-transfer from `google/gemma-4-E2B`).
+  - "gemma-letter"     : Arm 4, the MAXIMAL-TRANSFER control. Keeps 100% of the pretrained
+                         Gemma-4-E2B (body, NLP letter-embeddings, Per-Layer-Embeddings, TIED LM head
+                         over the full 262144 NLP vocab) — NOTHING reinitialized (unlike arm 3, which
+                         re-inits embeddings/PLE/head). Only the objective changes (bidirectional MLM)
+                         and protein sequences are fed PER-LETTER (one amino acid = one Gemma single-
+                         char token); the model's full-vocab logits are GATHERED into the 64-wide
+                         protein-vocab layout and clipped to valid AAs, so the loss + ProteinGym
+                         scoring run UNCHANGED on the same softmax support as the other arms.
 
 `size` selects a PARAMETER-MATCHED config tier (matched on NON-embedding BODY params; see below):
   - "matched-small" (default) : fast harness check. ESMC d512/h8/L16 = 54.576M body (muP proxy);
@@ -161,8 +169,11 @@ def build_model(arm: str, size: str = "matched-small", device: str = "cuda",
         return _build_gemma_scratch(size, device, attn_impl=attn_impl)
     if arm == "gemma-pretrained":
         return _build_gemma_pretrained(size, device, attn_impl=attn_impl)
+    if arm == "gemma-letter":
+        return _build_gemma_letter(size, device, attn_impl=attn_impl)
     raise ValueError(
-        f"unknown arm '{arm}' (expected 'esmc', 'gemma-scratch', or 'gemma-pretrained')"
+        f"unknown arm '{arm}' (expected 'esmc', 'gemma-scratch', 'gemma-pretrained', "
+        f"or 'gemma-letter')"
     )
 
 
@@ -324,5 +335,87 @@ def _build_gemma_pretrained(size: str, device: str, attn_impl: str = "eager"):
         "num_key_value_heads": cfg.num_key_value_heads,
         "head_dim": cfg.head_dim,
         "is_causal": cfg.is_causal,
+    })
+    return model, forward_fn, meta
+
+
+# ----------------------------------------------------------------------------------------
+# Arm 4: "gemma-letter" — maximal-transfer control (keep 100% of pretrained Gemma).
+# ----------------------------------------------------------------------------------------
+# Unlike arm 3 (gemma-pretrained), this arm keeps the FULL pretrained Gemma-4-E2B: NLP
+# letter-embeddings, Per-Layer-Embeddings, AND the TIED LM head over the full 262144 NLP
+# vocab. NOTHING is reinitialized. Protein sequences are fed PER-LETTER (one amino acid =
+# one Gemma single-char token); the full-vocab logits are gathered into the 64-wide
+# protein-vocab layout and clipped to valid AAs (see models_gemma.GemmaLetterMLM), so the
+# train loop's cross-entropy and ProteinGym scoring run UNCHANGED on the same softmax as
+# the other arms. The only changes vs the released LLM are (1) bidirectional attention and
+# (2) per-letter input + AA-restricted output.
+
+
+def _gemma_letter_small_config():
+    """A SMALL random Gemma4 config for CPU mechanics testing of the gemma-letter arm.
+
+    CRITICAL: `vocab_size` (and the PLE vocab) MUST stay at the FULL Gemma NLP vocab
+    (262144) — arm 4's whole point is to gather columns out of the full-vocab pretrained
+    head (ids ~236773-236953), so the logits MUST span that range or the gather is out of
+    bounds. We only shrink hidden/layers/heads for speed; the 262144×hidden embedding is the
+    dominant cost but stays small at hidden=128 (~34M params). This config is RANDOM-init
+    (no pretrained weights) and exists ONLY to exercise the translation + bidirectional
+    forward + AA-restricted remap plumbing on CPU; the real run uses from_pretrained.
+    """
+    from models_gemma import gemma4_e4b_text_config, GEMMA_FULL_VOCAB
+    return gemma4_e4b_text_config(
+        vocab_size=GEMMA_FULL_VOCAB,
+        vocab_size_per_layer_input=GEMMA_FULL_VOCAB,
+        hidden_size=128,
+        intermediate_size=256,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=64,
+        global_head_dim=64,
+        hidden_size_per_layer_input=64,
+        sliding_window=512,
+        max_position_embeddings=2048,
+        tie_word_embeddings=True,  # keep the head tied to embeddings, as in released Gemma
+        layer_types=["sliding_attention", "full_attention"],
+    )
+
+
+def _build_gemma_letter(size: str, device: str, attn_impl: str = "eager"):
+    from models_gemma import GemmaLetterMLM
+    if size == "matched-small":
+        # CPU MECHANICS ONLY: small RANDOM Gemma4 (full NLP vocab kept) exercising the arm-4
+        # plumbing — per-letter translation, bidirectional forward, AA-restricted output remap —
+        # without the 28GB E2B download. Loads only the (small) Gemma tokenizer for PROTEIN_TO_GEMMA.
+        config = _gemma_letter_small_config()
+        model = GemmaLetterMLM.from_scratch(config, repo=HF_E2B_REPO,
+                                            attn_impl=attn_impl).to(device)
+        model_name = "Gemma4ForCausalLM (gemma-letter, matched-small: random full-vocab body)"
+        cfg = config
+    else:
+        # Real scale ("matched-e2b"): load the FULL released Gemma-4-E2B (body + PLE + tied
+        # head, ALL kept), flip to bidirectional. NOTHING reinitialized. Downloads on first call.
+        model = GemmaLetterMLM.from_pretrained(HF_E2B_REPO, attn_impl=attn_impl).to(device)
+        model_name = f"Gemma4ForCausalLM (gemma-letter, pretrained {HF_E2B_REPO}, keep-everything)"
+        cfg = model.config
+
+    def forward_fn(batch):
+        # Translate protein->Gemma ids happens INSIDE the model. PACKED loader -> route
+        # integer seq_id (4D block-diagonal bidirectional mask). STREAMING -> 2D padding mask.
+        if "seq_id" in batch:
+            return model(batch["input_ids"], seq_id=batch["seq_id"])
+        return model(batch["input_ids"], batch["attention_mask"])
+
+    meta = _meta_for("gemma-letter", size, model, {
+        "model": model_name,
+        "hidden_size": cfg.hidden_size,
+        "num_hidden_layers": cfg.num_hidden_layers,
+        "num_attention_heads": cfg.num_attention_heads,
+        "num_key_value_heads": cfg.num_key_value_heads,
+        "head_dim": cfg.head_dim,
+        "is_causal": cfg.is_causal,
+        "gemma_vocab_size": cfg.vocab_size,  # FULL 262144 (kept); output remapped to 64
+        "keep_everything": True,
     })
     return model, forward_fn, meta

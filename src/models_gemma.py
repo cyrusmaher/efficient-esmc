@@ -126,6 +126,44 @@ def _make_bidirectional(config: Gemma4TextConfig,
     return config
 
 
+def packed_mask_mapping(config: Gemma4TextConfig, input_ids: torch.Tensor,
+                        seq_id: torch.Tensor, proxy_dtype: torch.dtype) -> dict:
+    """Build the per-layer-type 4D additive mask dict for a PACKED batch.
+
+    Uses transformers' own bidirectional mask builders with an `and_mask_function`
+    that enforces same-(non-padding-)segment attention (`seq_id[i] == seq_id[j]`),
+    i.e. block-diagonal isolation. Returns {'full_attention': mask,
+    'sliding_attention': mask}; `Gemma4TextModel.forward` accepts this dict directly
+    (it then skips its own causal-mask creation), and `Gemma4ForCausalLM.forward`
+    passes `attention_mask` straight through to it. Works on eager AND sdpa/flash:
+    the 4D mask fully encodes both bidirectionality and the packing constraint.
+
+    Shared by `GemmaProteinMLM` (arms 2/3) and `GemmaLetterMLM` (arm 4) so the
+    packing semantics can never drift between the I/O-swapped and keep-everything paths.
+    """
+    from transformers import masking_utils as mu
+    B, T = input_ids.shape
+    # The mask builders only read inputs_embeds' (B, T, *) shape + device + dtype, so pass a
+    # zero-strided proxy instead of recomputing the (large) token embedding here — the body's
+    # own forward computes the real embeddings. dtype mirrors the body's compute dtype.
+    inputs_embeds = torch.empty(
+        (B, T, 1), device=input_ids.device, dtype=proxy_dtype
+    ).expand(B, T, config.hidden_size)
+    position_ids = torch.arange(T, device=input_ids.device).unsqueeze(0).expand(B, T)
+    mask_kwargs = dict(config=config, inputs_embeds=inputs_embeds,
+                       attention_mask=None, past_key_values=None,
+                       position_ids=position_ids)
+    # seq_id equality => block-diagonal; PAD_SEG (-1) positions only match other
+    # PAD_SEG positions, isolating leftover/padding (those are -100 in labels).
+    and_fn = mu.packed_sequence_mask_function(seq_id)
+    return {
+        "full_attention": mu.create_bidirectional_mask(
+            **mask_kwargs, and_mask_function=and_fn),
+        "sliding_attention": mu.create_bidirectional_sliding_window_mask(
+            **mask_kwargs, and_mask_function=and_fn),
+    }
+
+
 class GemmaProteinMLM(nn.Module):
     """Bidirectional Gemma4 MLM encoder for proteins.
 
@@ -201,37 +239,11 @@ class GemmaProteinMLM(nn.Module):
         nn.init.normal_(self.mlm_head.weight, std=self.config.initializer_range)
 
     def _packed_mask_mapping(self, input_ids: torch.Tensor, seq_id: torch.Tensor) -> dict:
-        """Build the per-layer-type 4D additive mask dict for a PACKED batch.
-
-        Uses transformers' own bidirectional mask builders with an `and_mask_function`
-        that enforces same-(non-padding-)segment attention (`seq_id[i] == seq_id[j]`),
-        i.e. block-diagonal isolation. Returns {'full_attention': mask,
-        'sliding_attention': mask}; Gemma4TextModel.forward accepts this dict directly
-        (it then skips its own causal-mask creation). Works on eager AND sdpa/flash:
-        the 4D mask fully encodes both bidirectionality and the packing constraint.
-        """
-        from transformers import masking_utils as mu
-        B, T = input_ids.shape
-        # The mask builders only read inputs_embeds' (B, T, *) shape + device + dtype, so pass a
-        # zero-strided proxy instead of recomputing the (large) token embedding here — the body's
-        # own forward computes the real embeddings. dtype mirrors the body's compute dtype.
-        proxy_dtype = self.body.embed_tokens.weight.dtype
-        inputs_embeds = torch.empty(
-            (B, T, 1), device=input_ids.device, dtype=proxy_dtype
-        ).expand(B, T, self.config.hidden_size)
-        position_ids = torch.arange(T, device=input_ids.device).unsqueeze(0).expand(B, T)
-        mask_kwargs = dict(config=self.config, inputs_embeds=inputs_embeds,
-                           attention_mask=None, past_key_values=None,
-                           position_ids=position_ids)
-        # seq_id equality => block-diagonal; PAD_SEG (-1) positions only match other
-        # PAD_SEG positions, isolating leftover/padding (those are -100 in labels).
-        and_fn = mu.packed_sequence_mask_function(seq_id)
-        return {
-            "full_attention": mu.create_bidirectional_mask(
-                **mask_kwargs, and_mask_function=and_fn),
-            "sliding_attention": mu.create_bidirectional_sliding_window_mask(
-                **mask_kwargs, and_mask_function=and_fn),
-        }
+        """Per-layer-type 4D additive mask dict for a PACKED batch (delegates to the
+        shared module-level `packed_mask_mapping`)."""
+        return packed_mask_mapping(
+            self.config, input_ids, seq_id,
+            proxy_dtype=self.body.embed_tokens.weight.dtype)
 
     def forward(self, input_ids: torch.Tensor,
                 attention_mask: torch.Tensor | None = None,
@@ -350,6 +362,256 @@ class GemmaProteinMLM(nn.Module):
         cfg.tie_word_embeddings = False
         _make_bidirectional(cfg)
         return cfg
+
+
+# =====================================================================
+# Arm 4 — "gemma-letter": maximal-transfer control (keep 100% of pretrained Gemma)
+# =====================================================================
+# Unlike arm 3 (which re-inits the token embedding + Per-Layer-Embeddings + adds a
+# fresh MLM head for the 64-token protein vocab — body-transfer only), arm 4 keeps the
+# FULL pretrained Gemma-4-E2B: its NLP letter-embeddings, its Per-Layer-Embeddings, and
+# its tied LM head over the whole 262144 NLP vocab. NOTHING is reinitialized. Only TWO
+# things change vs the released LLM:
+#   (1) objective: bidirectional MLM (`config.is_causal=False`, same as arms 2/3), and
+#   (2) protein sequences are fed PER-LETTER — each amino acid is one Gemma single-char
+#       token — and predictions are RESTRICTED to amino acids.
+# This isolates "keep the pretrained NLP letter-embeddings" vs arm-3's "re-init them",
+# and stays directly loss-comparable to the other arms because the loss runs over the
+# SAME 64-wide protein-vocab softmax (see the output remap below).
+
+# Gemma special-token ids (released gemma-4 tokenizer): <pad>=0, <eos>=1, <bos>=2,
+# <unk>=3, <mask>=4. These are constant across gemma-4 checkpoints; hard-coded so the
+# protein->Gemma map for the FIVE ESMC specials needs no tokenizer round-trip and the
+# CPU mechanics test (small random config) never has to hit the network.
+GEMMA_PAD, GEMMA_EOS, GEMMA_BOS, GEMMA_UNK, GEMMA_MASK = 0, 1, 2, 3, 4
+GEMMA_FULL_VOCAB = 262144  # released gemma-4 NLP vocab; the pretrained LM head spans this.
+
+# Map the FIVE ESMC special tokens to Gemma specials (per the arm-4 spec):
+#   <cls> -> Gemma <bos>(2), <pad> -> <pad>(0), <eos> -> <eos>(1),
+#   <unk> -> <unk>(3), <mask> -> <mask>(4).
+_SPECIAL_TO_GEMMA = {
+    "<cls>": GEMMA_BOS, "<pad>": GEMMA_PAD, "<eos>": GEMMA_EOS,
+    "<unk>": GEMMA_UNK, "<mask>": GEMMA_MASK,
+}
+
+
+def build_protein_to_gemma(tokenizer=None, repo: str = "google/gemma-4-E2B"):
+    """Build PROTEIN_TO_GEMMA: a length-`PROTEIN_VOCAB_SIZE` (64) int list mapping every
+    PROTEIN-vocab id (the 33-token ESMC vocab from data.py, padded to 64) to a Gemma
+    token id, plus the boolean `is_aa` column mask used by the output remap.
+
+    Layout (column j = protein-vocab id j):
+      * The five ESMC specials (<cls>/<pad>/<eos>/<unk>/<mask>) -> Gemma specials
+        (<bos>/<pad>/<eos>/<unk>/<mask>); these are NOT amino-acid columns.
+      * Every amino-acid / ambiguity LETTER (L,A,G,...,X,B,U,Z,O) and the three
+        separators (. - |) -> its Gemma SINGLE-CHAR piece id via
+        `tokenizer.convert_tokens_to_ids(letter)`. All 20 AAs + ambiguity codes are
+        single Gemma tokens (ids ~236773-236953). Any char with no single token falls
+        back to Gemma <unk> (convert_tokens_to_ids already returns unk_token_id there).
+      * Unused/padded protein columns (33..63) point at Gemma <pad> as a harmless
+        placeholder and are NOT amino-acid columns.
+
+    `is_aa[j]` is True only for the 20 standard AAs + 5 ambiguity codes (protein ids in
+    [AA_MIN, 29) i.e. [4, 29)) — i.e. the columns whose logits the model is allowed to
+    use. The output remap forces every non-`is_aa` column to a large negative so the
+    64-wide softmax (and the cross-entropy / ProteinGym scoring built on it) is RESTRICTED
+    to amino acids, exactly matching the other arms' valid-AA support.
+
+    Returns (protein_to_gemma: list[int] len 64, is_aa: list[bool] len 64). `tokenizer`
+    may be passed in (avoids a reload); otherwise loaded from `repo`.
+    """
+    import sys as _sys
+    import os as _os
+    _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+    import data  # ESMC VOCAB / TOK2ID / id ranges (single source of truth)
+
+    if tokenizer is None:
+        from transformers import AutoTokenizer
+        tokenizer = AutoTokenizer.from_pretrained(repo)
+
+    protein_to_gemma = [GEMMA_PAD] * PROTEIN_VOCAB_SIZE
+    is_aa = [False] * PROTEIN_VOCAB_SIZE
+    # data.VOCAB lists the 33 ESMC tokens in protein-id order (index == protein id).
+    for pid, tok in enumerate(data.VOCAB):
+        if tok in _SPECIAL_TO_GEMMA:
+            protein_to_gemma[pid] = _SPECIAL_TO_GEMMA[tok]
+        else:
+            # An amino-acid / ambiguity letter or a separator: per-LETTER single-char id.
+            gid = tokenizer.convert_tokens_to_ids(tok)
+            protein_to_gemma[pid] = int(gid if gid is not None else GEMMA_UNK)
+    # AA columns = the 20 standard AAs + 5 ambiguity codes (X B U Z O); the separators
+    # (. - |) and all specials are excluded from the softmax support, matching the other
+    # arms which only ever predict over real residues. STD AAs are [AA_MIN, AA_MAX)=[4,24);
+    # the five ambiguity codes immediately follow (ids 24..28). data.VOCAB encodes this order.
+    AMBIG = ("X", "B", "U", "Z", "O")
+    for pid, tok in enumerate(data.VOCAB):
+        if (data.AA_MIN <= pid < data.AA_MAX) or tok in AMBIG:
+            is_aa[pid] = True
+    return protein_to_gemma, is_aa
+
+
+class GemmaLetterMLM(nn.Module):
+    """Arm 4: bidirectional MLM on top of the FULL pretrained Gemma-4-E2B, kept 100%
+    intact (NLP letter-embeddings, Per-Layer-Embeddings, tied LM head over the 262144
+    NLP vocab). Only the objective (bidirectional) + per-letter protein input + AA-
+    restricted output change.
+
+    Interface (identical to GemmaProteinMLM so it is drop-in for the training loop):
+        logits = model(input_ids, attention_mask=None, seq_id=None) -> (B, T, 64)
+    where `input_ids` arrive in the 33-token PROTEIN vocab (from the SAME packed/streaming
+    loaders, unchanged). Internally:
+      1. translate protein ids -> Gemma ids on-device (PROTEIN_TO_GEMMA gather),
+      2. run Gemma4ForCausalLM bidirectionally (packed seq_id -> 4D block mask), giving
+         (B,T,262144) logits from the pretrained tied head,
+      3. GATHER the 64 protein-layout columns out of those logits and force every non-AA
+         column to -1e4, returning (B,T,64) on the SAME softmax support as the other arms.
+    """
+
+    NEG = -1e4  # large negative for masked-out (non-AA / padded) protein-vocab columns
+
+    def __init__(self, config: Gemma4TextConfig, protein_to_gemma, is_aa,
+                 _build_body: bool = True, attn_impl: str = "eager"):
+        super().__init__()
+        from transformers import Gemma4ForCausalLM
+        _make_bidirectional(config, attn_impl=attn_impl)
+        self.config = config
+        self.vocab_size = PROTEIN_VOCAB_SIZE
+        if _build_body:
+            # Full causal-LM wrapper: pretrained body (.model) + tied LM head (.lm_head)
+            # over the FULL NLP vocab. NOTHING swapped — keep-everything by construction.
+            self.lm = Gemma4ForCausalLM(config)
+        # Register the translation tables as buffers so they move with .to(device) and
+        # are saved/restored with the model, but are NOT trainable parameters.
+        self.register_buffer(
+            "protein_to_gemma",
+            torch.tensor(protein_to_gemma, dtype=torch.long), persistent=False)
+        # Column mask over the 64 protein-vocab slots: True = keep the gathered logit,
+        # False = force to NEG (non-AA letters, separators, specials, padded 33..63).
+        self.register_buffer(
+            "aa_col_mask",
+            torch.tensor(is_aa, dtype=torch.bool), persistent=False)
+
+    @property
+    def body(self):
+        # Expose the text backbone under `.body` so body_param_count / debug helpers that
+        # look for `.body.embed_tokens` / `.body.embed_tokens_per_layer` still work.
+        return self.lm.model
+
+    def _remap_logits(self, gemma_logits: torch.Tensor) -> torch.Tensor:
+        """(B,T,262144) Gemma logits -> (B,T,64) protein-layout logits.
+
+        Column j of the output is the Gemma logit at id PROTEIN_TO_GEMMA[j] (gather along
+        the vocab dim); every non-AA protein column is then set to NEG so the resulting
+        64-wide softmax lives only on the valid amino acids — matching the other arms and
+        making the train-loop cross-entropy + ProteinGym masked-marginal work UNCHANGED.
+        """
+        B, T, _ = gemma_logits.shape
+        idx = self.protein_to_gemma.view(1, 1, -1).expand(B, T, PROTEIN_VOCAB_SIZE)
+        gathered = torch.gather(gemma_logits, 2, idx)              # (B, T, 64)
+        neg = gathered.new_full((), self.NEG)
+        return torch.where(self.aa_col_mask.view(1, 1, -1), gathered, neg)
+
+    def forward(self, input_ids: torch.Tensor,
+                attention_mask: torch.Tensor | None = None,
+                seq_id: torch.Tensor | None = None) -> torch.Tensor:
+        # 1) protein-vocab ids -> Gemma ids (on-device gather; preserves shape).
+        gemma_ids = self.protein_to_gemma[input_ids]
+        # 2) bidirectional Gemma forward. Packed -> 4D block-diagonal mask from seq_id;
+        #    streaming -> 2D padding mask (0/1). Mirrors GemmaProteinMLM exactly.
+        if seq_id is not None:
+            mask_arg = packed_mask_mapping(
+                self.config, gemma_ids, seq_id,
+                proxy_dtype=self.lm.model.embed_tokens.weight.dtype)
+        else:
+            mask_arg = attention_mask
+            if mask_arg is not None and mask_arg.dtype == torch.bool:
+                mask_arg = mask_arg.to(input_ids.dtype if input_ids.dtype
+                                       in (torch.long, torch.int) else torch.long)
+        out = self.lm(input_ids=gemma_ids, attention_mask=mask_arg, use_cache=False)
+        # 3) clip to valid AAs -> (B, T, 64) on the shared protein-vocab softmax support.
+        return self._remap_logits(out.logits)
+
+    # ---- init modes -------------------------------------------------------
+
+    @classmethod
+    def from_scratch(cls, config: Gemma4TextConfig, *, tokenizer=None,
+                     repo: str = "google/gemma-4-E2B",
+                     attn_impl: str = "eager") -> "GemmaLetterMLM":
+        """CPU MECHANICS ONLY: a small RANDOM Gemma4 config exercising the full arm-4 plumbing
+        (per-letter translation, bidirectional forward, AA-restricted output remap) without the
+        28GB E2B download. Used by `models.build_model('gemma-letter','matched-small',...)`.
+        Real runs use `from_pretrained` (matched-e2b)."""
+        p2g, is_aa = build_protein_to_gemma(tokenizer=tokenizer, repo=repo)
+        return cls(config, p2g, is_aa, attn_impl=attn_impl)
+
+    @classmethod
+    def from_pretrained(cls, repo: str = "google/gemma-4-E2B",
+                        attn_impl: str = "eager", **hf_kwargs) -> "GemmaLetterMLM":
+        """Arm 4 real scale: load the FULL released Gemma-4-E2B as a Gemma4ForCausalLM —
+        pretrained body + Per-Layer-Embeddings + tied LM head, all kept. The ONLY change is
+        `config.is_causal=False` (bidirectional). NOTHING is reinitialized and the vocab is
+        NOT shrunk (output restriction happens at the logit-remap step, not by surgery on the
+        head). The released gemma-4 checkpoints are multimodal: the text-backbone weights live
+        under `model.language_model.`, so we build the bidirectional CausalLM and load the
+        remapped text weights into `.model` (same remap approach as GemmaProteinMLM.from_pretrained),
+        plus the tied LM head. Downloads ~weights on first call.
+        """
+        import glob, os
+        from transformers import AutoConfig, Gemma4ForCausalLM, AutoTokenizer
+        from safetensors.torch import load_file
+        from huggingface_hub import snapshot_download
+
+        tokenizer = AutoTokenizer.from_pretrained(repo)
+        p2g, is_aa = build_protein_to_gemma(tokenizer=tokenizer, repo=repo)
+
+        _auto = AutoConfig.from_pretrained(repo)
+        cfg = getattr(_auto, "text_config", _auto)
+        # Keep-everything: do NOT touch vocab_size / PLE vocab; only flip to bidirectional.
+        _make_bidirectional(cfg, attn_impl=attn_impl)
+
+        self = cls.__new__(cls)
+        nn.Module.__init__(self)
+        self.config = cfg
+        self.vocab_size = PROTEIN_VOCAB_SIZE
+        lm = Gemma4ForCausalLM(cfg)  # full NLP-vocab body + tied head
+        snap = snapshot_download(repo, allow_patterns=["*.safetensors"])
+        full_sd = {}
+        for f in sorted(glob.glob(os.path.join(snap, "*.safetensors"))):
+            full_sd.update(load_file(f))
+        # Text-backbone weights live under model.language_model.* in the multimodal ckpt.
+        # Remap that prefix to the Gemma4ForCausalLM layout: body -> "model.", and the tied
+        # LM head ("...lm_head" if present; otherwise it ties to model.embed_tokens).
+        PREFIX = "model.language_model."
+        remapped = {}
+        for k, v in full_sd.items():
+            if k.startswith(PREFIX):
+                remapped["model." + k[len(PREFIX):]] = v
+            elif k.startswith("lm_head."):
+                remapped[k] = v
+        if not remapped:
+            raise RuntimeError(
+                f"no '{PREFIX}*' tensors found in {repo}; checkpoint layout changed")
+        missing, unexpected = lm.load_state_dict(remapped, strict=False)
+        # Guard against a silent all-random body (Arm 4 must keep the pretrained weights).
+        # lm_head may be legitimately missing from the ckpt when it is TIED to embed_tokens —
+        # transformers re-ties it in post_init/from the config, so don't treat it as missing.
+        real_missing = [m for m in missing
+                        if "rotary" not in m and "inv_freq" not in m
+                        and not m.startswith("lm_head.")]
+        assert not real_missing, (
+            f"pretrained Gemma weights did not load from {repo}: {real_missing[:8]} "
+            f"(of {len(real_missing)}). Arm 4 must keep 100% pretrained -> would be invalid.")
+        # Ensure the LM head is tied to the (pretrained) input embeddings if the ckpt didn't
+        # carry a separate head — this is the released gemma-4 default (tie_word_embeddings).
+        lm.tie_weights()
+        self.lm = lm
+        self.register_buffer(
+            "protein_to_gemma",
+            torch.tensor(p2g, dtype=torch.long), persistent=False)
+        self.register_buffer(
+            "aa_col_mask",
+            torch.tensor(is_aa, dtype=torch.bool), persistent=False)
+        return self
 
 
 # =====================================================================
