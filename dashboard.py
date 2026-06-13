@@ -88,15 +88,26 @@ def loglinear_forecast(steps, losses, warmup=0, target=250000, alpha=0.05):
         res = sm.OLS(y, X).fit(cov_type="HAC", cov_kwds={"maxlags": maxlags})
         pr = res.get_prediction([[1.0, np.log10(target)]])
         ci = pr.conf_int(alpha=alpha)[0]               # HAC-aware mean-prediction CI
-        return {
+        out = {
             "a": float(res.params[0]), "b": float(res.params[1]),
             "slope_per_decade": float(res.params[1]),
             "r2": float(res.rsquared), "n": int(len(x)),
             "warmup": int(max(warmup, 0)), "target_step": int(target),
             "pred": float(pr.predicted_mean[0]),
             "ci_lo": float(ci[0]), "ci_hi": float(ci[1]),
-            "last_step": float(x[-1]), "last_loss": float(y[-1]),
+            # span of the FITTED region, so the client can draw the regression line through
+            # exactly the points it was fit on (step>warmup) and the extrapolation beyond it.
+            "first_step": float(x.min()), "last_step": float(x.max()),
+            "last_loss": float(y[-1]),
         }
+        # Degenerate input (e.g. constant loss -> R^2 = 0/0, or a singular HAC cov) yields
+        # NaN/Inf, which would serialize to invalid JSON and FREEZE the dashboard refresh
+        # (same failure mode the spearman guard avoids). Drop the forecast if any value is
+        # non-finite rather than emit a poisoned payload.
+        if not all(math.isfinite(out[k]) for k in
+                   ("a", "b", "r2", "pred", "ci_lo", "ci_hi", "first_step", "last_step")):
+            return None
+        return out
     except Exception:
         return None
 
@@ -670,6 +681,14 @@ function smoothCurve(pts){  // centered moving average, window ~4% of points (mi
   }
   return out;
 }
+function fcLine(f, x0, x1, n){  // sample y = a + b*log10(x) so the line is correct on BOTH
+  const out = [], l0 = Math.log10(x0), l1 = Math.log10(x1);   // linear and log x-axes
+  for (let i = 0; i < n; i++){
+    const lx = l0 + (l1 - l0) * (n === 1 ? 0 : i / (n - 1));
+    out.push({x: Math.pow(10, lx), y: f.a + f.b * lx});
+  }
+  return out;
+}
 function drawChart(){
   const useTok = xmode === "tokens";
   const xtype = (xscale === "log") ? "logarithmic" : "linear";
@@ -687,22 +706,35 @@ function drawChart(){
         borderWidth: 2, pointRadius: 0, tension: .15,
       };
     });
-  // Forecast overlays (STEP mode only — the forecast lives in step-space): a dashed
-  // extrapolation from the last observed point to (250k, predicted loss) + a vertical
-  // HAC 95% CI error bar at 250k. Forecast y-values join the pinned y-range so the bar
-  // isn't clipped. Tagged "__fc__" so they're hidden from the legend.
+  // Forecast overlays (STEP mode only — the forecast lives in step-space):
+  //   (1) the regression line drawn through EXACTLY the points it was fit on
+  //       [first_step(=warmup).. last_step] — long-dash, so you can see it does NOT
+  //       run back to step 0 / the full dataset;
+  //   (2) the extrapolation [last_step .. 250k] — dotted, visibly "projected";
+  //   (3) a vertical HAC 95% CI error bar at 250k.
+  // Each segment is sampled from y = a + b*log10(step) so it is correct on BOTH the
+  // linear and log x-axes (a straight line only on log-x). Tagged "__fc__" -> off-legend.
   if (!useTok){
     for (const r of lastRuns){
       const f = r.forecast;
-      if (!f) continue;
-      for (const yv of [f.pred, f.ci_lo, f.ci_hi]){ if (yv < ymin) ymin = yv; if (yv > ymax) ymax = yv; }
-      datasets.push({
-        label: `__fc__${r.run_id}`, fc: true,
-        data: [{x: f.last_step, y: f.last_loss}, {x: f.target_step, y: f.pred}],
+      if (!f || !(f.first_step > 0) || !(f.last_step > f.first_step)) continue;
+      const yAt = (x) => f.a + f.b * Math.log10(x);
+      for (const yv of [f.pred, f.ci_lo, f.ci_hi, yAt(f.first_step), yAt(f.last_step)]){
+        if (yv < ymin) ymin = yv; if (yv > ymax) ymax = yv;   // keep the overlay un-clipped
+      }
+      datasets.push({   // (1) fit line over the fitted region
+        label: `__fc__fit__${r.run_id}`, fc: true,
+        data: fcLine(f, f.first_step, f.last_step, 40),
         borderColor: r.color, backgroundColor: r.color,
-        borderWidth: 1.5, borderDash: [6, 4], pointRadius: 0, tension: 0,
+        borderWidth: 2, borderDash: [8, 4], pointRadius: 0, tension: 0,
       });
-      datasets.push({   // vertical 95% CI bar at the target step, with end-caps
+      datasets.push({   // (2) extrapolation region
+        label: `__fc__ext__${r.run_id}`, fc: true,
+        data: fcLine(f, f.last_step, f.target_step, 40),
+        borderColor: r.color, backgroundColor: r.color,
+        borderWidth: 2, borderDash: [2, 4], pointRadius: 0, tension: 0,
+      });
+      datasets.push({   // (3) vertical 95% CI bar at the target step, with end-caps
         label: `__fc__ci__${r.run_id}`, fc: true,
         data: [{x: f.target_step, y: f.ci_lo}, {x: f.target_step, y: f.ci_hi}],
         borderColor: r.color, backgroundColor: r.color,
