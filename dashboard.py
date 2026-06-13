@@ -59,6 +59,48 @@ def _read_metrics(path):
     return rows
 
 
+def loglinear_forecast(steps, losses, warmup=0, target=250000, alpha=0.05):
+    """Expected loss at ``target`` steps from a log-linear fit  loss = a + b*log10(step),
+    fit on step>warmup with HAC (Newey-West) standard errors robust to the autocorrelated
+    training-loss residuals (statsmodels — not hand-rolled). Returns a dict with the point
+    estimate + 95% mean-prediction CI, or None if statsmodels is missing / too few points.
+
+    The CI is the SAMPLING uncertainty of the extrapolation *conditional on the log-linear
+    trend holding to* ``target`` (HAC-honest about autocorrelation); it does NOT include
+    model-misspecification risk (the curve must eventually bend toward an irreducible floor),
+    so far extrapolations read optimistic. log-linear is the alpha->0 limit of the power law
+    E + A*step^-alpha — the only parametrization this pre-asymptotic window can identify.
+    """
+    try:
+        import numpy as np
+        import statsmodels.api as sm
+    except Exception:
+        return None
+    x = np.asarray(steps, dtype=float)
+    y = np.asarray(losses, dtype=float)
+    keep = (x > max(warmup, 0)) & np.isfinite(x) & np.isfinite(y)
+    x, y = x[keep], y[keep]
+    if len(x) < 20 or x.max() <= 0 or np.ptp(x) == 0:
+        return None
+    try:
+        X = sm.add_constant(np.log10(x))
+        maxlags = max(1, int(round(len(x) ** 0.25)))   # Newey-West rule-of-thumb bandwidth
+        res = sm.OLS(y, X).fit(cov_type="HAC", cov_kwds={"maxlags": maxlags})
+        pr = res.get_prediction([[1.0, np.log10(target)]])
+        ci = pr.conf_int(alpha=alpha)[0]               # HAC-aware mean-prediction CI
+        return {
+            "a": float(res.params[0]), "b": float(res.params[1]),
+            "slope_per_decade": float(res.params[1]),
+            "r2": float(res.rsquared), "n": int(len(x)),
+            "warmup": int(max(warmup, 0)), "target_step": int(target),
+            "pred": float(pr.predicted_mean[0]),
+            "ci_lo": float(ci[0]), "ci_hi": float(ci[1]),
+            "last_step": float(x[-1]), "last_loss": float(y[-1]),
+        }
+    except Exception:
+        return None
+
+
 def load_runs():
     runs = []
     try:
@@ -91,6 +133,15 @@ def load_runs():
         latest = metrics[-1] if metrics else {}
         losses = [m["loss"] for m in metrics if isinstance(m.get("loss"), (int, float))]
         best_loss = min(losses) if losses else None
+
+        # Log-linear forecast of expected loss @250k steps (HAC 95% CI). Fit on the FULL
+        # (un-downsampled) curve, step>warmup, so the noise/autocorrelation model is honest.
+        fc_pairs = [(m["step"], m["loss"]) for m in metrics
+                    if isinstance(m.get("step"), (int, float))
+                    and isinstance(m.get("loss"), (int, float))]
+        warmup = (meta.get("config") or {}).get("warmup", 0) or 0
+        forecast = (loglinear_forecast([p[0] for p in fc_pairs], [p[1] for p in fc_pairs],
+                                       warmup=warmup) if fc_pairs else None)
 
         # Optional eval result written by src/eval_proteingym.py
         spearman = None
@@ -130,6 +181,7 @@ def load_runs():
             "n_metrics": len(metrics),
             "curve": curve,
             "curve_tok": curve_tok,
+            "forecast": forecast,
         })
     # Hide tiny smoke/validation runs (9M-55M) and aborted run-checks; show only the real
     # >=0.5B comparison runs that actually trained (>=100 steps) plus anything live now.
@@ -405,6 +457,21 @@ PAGE = r"""<!DOCTYPE html>
     </div>
 
     <div class="card full">
+      <h2 style="margin-top:.2em;">Forecast &mdash; expected loss @ 250k steps
+        <span class="muted" style="font-weight:400;font-size:.7em;">log-linear fit (step &gt; warmup), HAC 95% CI</span></h2>
+      <table id="fc-tbl"><thead><tr>
+        <th>arm</th><th>run</th><th class="num">L@250k</th><th class="num">95% CI</th>
+        <th class="num">slope/decade</th><th class="num">R&sup2;</th><th class="num">n</th>
+        <th class="num">latest loss</th>
+      </tr></thead><tbody></tbody></table>
+      <div class="sub" style="margin-top:.6em;">Loss &asymp; a + b&middot;log&#8321;&#8320;(step). The error bars are the
+        <em>sampling</em> uncertainty of the extrapolation assuming the log-linear trend holds to 250k
+        (HAC-robust to autocorrelation, via statsmodels); they do <em>not</em> capture the risk that the curve
+        bends toward an irreducible floor, so far extrapolations read optimistic. 250k &asymp; 0.5 decade past
+        current data. Shown on the chart (step mode) as a dashed extrapolation + a vertical 95% bar at 250k.</div>
+    </div>
+
+    <div class="card full">
       <h2 style="margin-top:.2em;">Run comparison</h2>
       <table id="cmp-tbl"><thead><tr>
         <th>arm</th><th>run</th><th class="num">params</th><th class="num">step</th>
@@ -501,6 +568,27 @@ function render(d){
     </tr>`).join("");
   }
 
+  // Forecast table (expected loss @250k steps, log-linear + HAC 95% CI)
+  let fb = document.querySelector("#fc-tbl tbody");
+  const fcRuns = lastRuns.filter(r => r.forecast);
+  if (!fcRuns.length){
+    fb.innerHTML = `<tr><td colspan="8" class="empty">No forecastable runs yet (need &ge;20 post-warmup points + statsmodels).</td></tr>`;
+  } else {
+    fb.innerHTML = fcRuns.map(r => {
+      const f = r.forecast;
+      return `<tr>
+        <td><span class="dot" style="background:${r.color}"></span>${r.arm}</td>
+        <td>${r.run_id}</td>
+        <td class="num best">${f.pred.toFixed(4)}</td>
+        <td class="num">[${f.ci_lo.toFixed(4)}, ${f.ci_hi.toFixed(4)}]</td>
+        <td class="num">${f.slope_per_decade.toFixed(4)}</td>
+        <td class="num">${f.r2.toFixed(3)}</td>
+        <td class="num">${f.n}</td>
+        <td class="num">${r.latest_loss==null?"-":Number(r.latest_loss).toFixed(4)}</td>
+      </tr>`;
+    }).join("");
+  }
+
   // GPU
   let g = "";
   if (!d.gpu || !d.gpu.length){
@@ -586,7 +674,7 @@ function drawChart(){
   const useTok = xmode === "tokens";
   const xtype = (xscale === "log") ? "logarithmic" : "linear";
   let ymin = Infinity, ymax = -Infinity;
-  const datasets = lastRuns
+  let datasets = lastRuns
     .filter(r => (useTok ? r.curve_tok : r.curve).length)
     .map(r => {
       const raw = (useTok ? r.curve_tok : r.curve);
@@ -599,6 +687,29 @@ function drawChart(){
         borderWidth: 2, pointRadius: 0, tension: .15,
       };
     });
+  // Forecast overlays (STEP mode only — the forecast lives in step-space): a dashed
+  // extrapolation from the last observed point to (250k, predicted loss) + a vertical
+  // HAC 95% CI error bar at 250k. Forecast y-values join the pinned y-range so the bar
+  // isn't clipped. Tagged "__fc__" so they're hidden from the legend.
+  if (!useTok){
+    for (const r of lastRuns){
+      const f = r.forecast;
+      if (!f) continue;
+      for (const yv of [f.pred, f.ci_lo, f.ci_hi]){ if (yv < ymin) ymin = yv; if (yv > ymax) ymax = yv; }
+      datasets.push({
+        label: `__fc__${r.run_id}`, fc: true,
+        data: [{x: f.last_step, y: f.last_loss}, {x: f.target_step, y: f.pred}],
+        borderColor: r.color, backgroundColor: r.color,
+        borderWidth: 1.5, borderDash: [6, 4], pointRadius: 0, tension: 0,
+      });
+      datasets.push({   // vertical 95% CI bar at the target step, with end-caps
+        label: `__fc__ci__${r.run_id}`, fc: true,
+        data: [{x: f.target_step, y: f.ci_lo}, {x: f.target_step, y: f.ci_hi}],
+        borderColor: r.color, backgroundColor: r.color,
+        borderWidth: 2, pointRadius: 3, pointStyle: "line", showLine: true, tension: 0,
+      });
+    }
+  }
   document.getElementById("noruns").style.display = datasets.length ? "none" : "block";
   // Pin y to the full data range (computed BEFORE the log x>0 filter) so toggling step/tokens
   // or linear/log never rescales the loss axis just because a point dropped off the x-axis.
@@ -618,7 +729,8 @@ function drawChart(){
                title:{display:true,text:"loss (nats)",color:"#9aa3b2"},
                ticks:{color:"#9aa3b2"}, grid:{color:"#23272f"} }
         },
-        plugins: { legend: { labels: { color:"#e6e8ee" } } }
+        plugins: { legend: { labels: { color:"#e6e8ee",
+          filter: (item) => !String(item.text).startsWith("__fc__") } } }
       }
     });
   } else {
