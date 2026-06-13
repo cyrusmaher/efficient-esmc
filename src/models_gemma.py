@@ -463,8 +463,10 @@ class GemmaLetterMLM(nn.Module):
       1. translate protein ids -> Gemma ids on-device (PROTEIN_TO_GEMMA gather),
       2. run Gemma4ForCausalLM bidirectionally (packed seq_id -> 4D block mask), giving
          (B,T,262144) logits from the pretrained tied head,
-      3. GATHER the 64 protein-layout columns out of those logits and force every non-AA
-         column to -1e4, returning (B,T,64) on the SAME softmax support as the other arms.
+      3. GATHER the 64 protein-layout columns out of those logits, returning (B,T,64) on the
+         SAME 64-wide support as the other arms during TRAINING (so the loss is directly
+         comparable and well-behaved on every label the masker can produce), and RESTRICTED
+         to the 25 valid AAs at EVAL/scoring time (predictions clipped to amino acids).
     """
 
     NEG = -1e4  # large negative for masked-out (non-AA / padded) protein-vocab columns
@@ -497,17 +499,33 @@ class GemmaLetterMLM(nn.Module):
         # look for `.body.embed_tokens` / `.body.embed_tokens_per_layer` still work.
         return self.lm.model
 
-    def _remap_logits(self, gemma_logits: torch.Tensor) -> torch.Tensor:
+    def _remap_logits(self, gemma_logits: torch.Tensor, restrict: bool) -> torch.Tensor:
         """(B,T,262144) Gemma logits -> (B,T,64) protein-layout logits.
 
         Column j of the output is the Gemma logit at id PROTEIN_TO_GEMMA[j] (gather along
-        the vocab dim); every non-AA protein column is then set to NEG so the resulting
-        64-wide softmax lives only on the valid amino acids — matching the other arms and
-        making the train-loop cross-entropy + ProteinGym masked-marginal work UNCHANGED.
+        the vocab dim). The AA restriction is applied ONLY when `restrict` is True (eval /
+        scoring), where every non-AA column is forced to NEG so predictions live on the 25
+        valid residues — exactly what the user asked for ("clip predictions to valid AAs").
+
+        When `restrict` is False (TRAINING), the gathered 64-wide logits are returned
+        UNCLIPPED. Two reasons, both responses to the review of commit aa47d3a:
+          1. Comparability: the other arms train over their full 64-column MLM head, so the
+             cross-entropy must see the same-width support — clipping to 25 would make arm
+             4's loss artificially lower and not directly comparable.
+          2. Stability: the dataloaders CAN emit a non-AA MLM target (`data.SPECIAL_IDS`
+             excludes only CLS/PAD/EOS/MASK, so a `<unk>` residue — or a separator — may be
+             masked). With the clip on, that target column would be NEG and the CE would
+             spike to ~1e4; leaving training unclipped gives it a finite gathered logit, so
+             the loss is well-behaved on every label the masker can produce.
+        The 33..63 padding columns are never labels (data emits ids 0..32 only); they gather
+        Gemma <pad>, whose logit is ~-inf for a real LM, so they carry ~0 mass — analogous to
+        the other arms' inert 33..63 head columns.
         """
         B, T, _ = gemma_logits.shape
         idx = self.protein_to_gemma.view(1, 1, -1).expand(B, T, PROTEIN_VOCAB_SIZE)
         gathered = torch.gather(gemma_logits, 2, idx)              # (B, T, 64)
+        if not restrict:
+            return gathered
         neg = gathered.new_full((), self.NEG)
         return torch.where(self.aa_col_mask.view(1, 1, -1), gathered, neg)
 
@@ -528,8 +546,11 @@ class GemmaLetterMLM(nn.Module):
                 mask_arg = mask_arg.to(input_ids.dtype if input_ids.dtype
                                        in (torch.long, torch.int) else torch.long)
         out = self.lm(input_ids=gemma_ids, attention_mask=mask_arg, use_cache=False)
-        # 3) clip to valid AAs -> (B, T, 64) on the shared protein-vocab softmax support.
-        return self._remap_logits(out.logits)
+        # 3) remap to (B, T, 64) protein layout. RESTRICT to valid AAs only at eval/scoring
+        #    time (self.training is False) so predictions are AA-only; during training return
+        #    the unclipped 64-wide logits (comparable to the other arms + spike-free on any
+        #    label the masker can produce). See _remap_logits for the full rationale.
+        return self._remap_logits(out.logits, restrict=not self.training)
 
     # ---- init modes -------------------------------------------------------
 

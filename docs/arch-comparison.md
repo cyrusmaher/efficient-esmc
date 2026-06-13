@@ -55,13 +55,19 @@ Mechanics (drop-in + loss-comparable):
 - *Model.* The full pretrained `Gemma4ForCausalLM` runs bidirectionally over the **whole** 262144
   vocab (tied head intact), producing `(B,T,262144)` logits. Packing isolation uses the same 4D
   block-diagonal mask from `seq_id` as the other Gemma arms (no cross-segment leak).
-- *Output remap ("clip to valid AAs").* The 262144-wide logits are **gathered** into a `(B,T,64)`
-  tensor laid out in the protein vocab (column *j* = the Gemma logit at `PROTEIN_TO_GEMMA[j]`), and
-  every non-AA column (separators, specials, padded 33..63) is forced to a large negative (−1e4).
-  The result is a 64-wide softmax over the **same 25-AA support** (20 standard + 5 ambiguity codes)
-  as every other arm, so the train-loop cross-entropy (labels = protein AA ids, `ignore_index=-100`)
-  and the ProteinGym masked-marginal scorer both work **UNCHANGED** and on directly comparable
-  numbers (loss ≈ ln(25) at random init).
+- *Output remap.* The 262144-wide logits are **gathered** into a `(B,T,64)` tensor laid out in the
+  protein vocab (column *j* = the Gemma logit at `PROTEIN_TO_GEMMA[j]`). The AA restriction is then
+  applied **only at eval/scoring time** (`model.eval()`): every non-AA column (separators, specials,
+  padded 33..63) is forced to −1e4 so predictions live on the **25 valid residues** (20 standard + 5
+  ambiguity codes) — the "clip predictions to valid AAs" the experiment is built around. During
+  **training** the gathered logits are returned **unclipped**, on the same **64-wide** support as the
+  other arms, for two reasons: (1) *comparability* — the ESMC/Gemma arms train over their full 64-column
+  head, so arm 4's cross-entropy must see the same-width softmax (clipping to 25 would make its loss
+  artificially lower); and (2) *stability* — the masker can select a non-AA target (`data.SPECIAL_IDS`
+  excludes only CLS/PAD/EOS/MASK, so a `<unk>` residue or a separator may be masked), and a clipped
+  −1e4 target column would spike the loss to ~1e4. So the train-loop cross-entropy (labels = protein AA
+  ids, `ignore_index=-100`) and the ProteinGym masked-marginal scorer both run **UNCHANGED**: training
+  loss ≈ ln(64) at random init (same scale as the other arms), eval predictions restricted to AAs.
 
 What it isolates: **keeping the pretrained NLP letter-embeddings (arm 4) vs re-initializing them
 (arm 3)** — the value of the model's native single-character embeddings as a protein prior. It is a

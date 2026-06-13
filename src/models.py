@@ -16,8 +16,9 @@ Arms (design locked 2026-06-12; base = Gemma 4, anchored at E2B ~2B):
                          re-inits embeddings/PLE/head). Only the objective changes (bidirectional MLM)
                          and protein sequences are fed PER-LETTER (one amino acid = one Gemma single-
                          char token); the model's full-vocab logits are GATHERED into the 64-wide
-                         protein-vocab layout and clipped to valid AAs, so the loss + ProteinGym
-                         scoring run UNCHANGED on the same softmax support as the other arms.
+                         protein-vocab layout (unclipped in training -> loss comparable to the other
+                         arms; clipped to valid AAs at eval/scoring), so the train loss + ProteinGym
+                         scoring run UNCHANGED on the same support as the other arms.
 
 `size` selects a PARAMETER-MATCHED config tier (matched on NON-embedding BODY params; see below):
   - "matched-small" (default) : fast harness check. ESMC d512/h8/L16 = 54.576M body (muP proxy);
@@ -346,10 +347,11 @@ def _build_gemma_pretrained(size: str, device: str, attn_impl: str = "eager"):
 # letter-embeddings, Per-Layer-Embeddings, AND the TIED LM head over the full 262144 NLP
 # vocab. NOTHING is reinitialized. Protein sequences are fed PER-LETTER (one amino acid =
 # one Gemma single-char token); the full-vocab logits are gathered into the 64-wide
-# protein-vocab layout and clipped to valid AAs (see models_gemma.GemmaLetterMLM), so the
-# train loop's cross-entropy and ProteinGym scoring run UNCHANGED on the same softmax as
-# the other arms. The only changes vs the released LLM are (1) bidirectional attention and
-# (2) per-letter input + AA-restricted output.
+# protein-vocab layout — unclipped in training (loss comparable to the other arms + safe on
+# any maskable label), clipped to valid AAs only at eval/scoring (see
+# models_gemma.GemmaLetterMLM) — so the train loop's cross-entropy and ProteinGym scoring run
+# UNCHANGED on the same support as the other arms. The only changes vs the released LLM are
+# (1) bidirectional attention and (2) per-letter input + AA-restricted predictions.
 
 
 def _gemma_letter_small_config():
