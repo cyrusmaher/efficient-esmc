@@ -13,22 +13,23 @@ Covers the pieces unique to this arm (added per the review of commit aa47d3a):
 OFFLINE + CPU-only: a tiny stub tokenizer stands in for the real Gemma tokenizer (no 28GB
 download, no network), and the model is a small random full-NLP-vocab-shaped Gemma. Gated on
 `gemma4_available` so it SKIPS cleanly under the `protein-esm` env (Gemma arms run under `ml`).
+
+NOTE: `models_gemma` pulls in Gemma4 symbols that DON'T exist in the `protein-esm` env, so it
+is imported LAZILY inside each test (after the `gemma4_available` skip) — never at module top —
+so collection doesn't blow up under that env. `data` is pure (safe to import at top).
 """
 from __future__ import annotations
-
-import math
 
 import pytest
 import torch
 import torch.nn.functional as F
 
 import data
-import models_gemma as mg
 
+# Gemma special-token ids (mirror models_gemma.GEMMA_* constants; hard-coded here so the stub
+# classes / module body never import models_gemma at collection time — see module docstring).
+_GEMMA_PAD, _GEMMA_EOS, _GEMMA_BOS, _GEMMA_UNK, _GEMMA_MASK = 0, 1, 2, 3, 4
 
-# --------------------------------------------------------------------------- #
-# Stub tokenizers (offline stand-ins for the Gemma SentencePiece tokenizer).
-# --------------------------------------------------------------------------- #
 # Verified real Gemma-4 single-char piece ids for the 20 AAs + 5 ambiguity codes (+ the
 # three separators). Used to assert the REAL map; the model tests use a small remap instead
 # so the config vocab can stay tiny.
@@ -43,7 +44,7 @@ _REAL_AA_IDS = {
 
 class _RealStub:
     """Returns the verified real Gemma ids for AA/ambiguity letters; UNK otherwise."""
-    unk_token_id = mg.GEMMA_UNK
+    unk_token_id = _GEMMA_UNK
 
     def convert_tokens_to_ids(self, tok):
         return _REAL_AA_IDS.get(tok, self.unk_token_id)
@@ -52,7 +53,7 @@ class _RealStub:
 class _SmallStub:
     """Maps each non-special VOCAB token to a distinct SMALL Gemma id (>=5) so a tiny config
     vocab suffices and the test model stays fast. UNK (id 3) for anything unmapped."""
-    unk_token_id = mg.GEMMA_UNK
+    unk_token_id = _GEMMA_UNK
 
     def __init__(self):
         self._m, nxt = {}, 5
@@ -68,7 +69,9 @@ class _SmallStub:
 
 
 def _small_letter_model(vocab: int):
-    """A tiny random GemmaLetterMLM whose logit width is `vocab` (>= the stub's max id)."""
+    """A tiny random GemmaLetterMLM whose logit width is `vocab` (>= the stub's max id).
+    Imports models_gemma lazily (callers are already past the gemma4_available skip)."""
+    import models_gemma as mg
     cfg = mg.gemma4_e4b_text_config(
         vocab_size=vocab, vocab_size_per_layer_input=vocab,
         hidden_size=64, intermediate_size=128, num_hidden_layers=2,
@@ -86,15 +89,16 @@ def _small_letter_model(vocab: int):
 def test_protein_to_gemma_map_and_is_aa(gemma4_available):
     if not gemma4_available:
         pytest.skip("Gemma arms run under `ml`")
+    import models_gemma as mg
     p2g, is_aa = mg.build_protein_to_gemma(tokenizer=_RealStub())
     assert len(p2g) == mg.PROTEIN_VOCAB_SIZE == 64 and len(is_aa) == 64
 
     # specials -> Gemma specials (NOT amino-acid columns)
-    assert p2g[data.CLS] == mg.GEMMA_BOS and not is_aa[data.CLS]
-    assert p2g[data.PAD] == mg.GEMMA_PAD and not is_aa[data.PAD]
-    assert p2g[data.EOS] == mg.GEMMA_EOS and not is_aa[data.EOS]
-    assert p2g[data.UNK] == mg.GEMMA_UNK and not is_aa[data.UNK]
-    assert p2g[data.MASK] == mg.GEMMA_MASK and not is_aa[data.MASK]
+    assert p2g[data.CLS] == mg.GEMMA_BOS == _GEMMA_BOS and not is_aa[data.CLS]
+    assert p2g[data.PAD] == mg.GEMMA_PAD == _GEMMA_PAD and not is_aa[data.PAD]
+    assert p2g[data.EOS] == mg.GEMMA_EOS == _GEMMA_EOS and not is_aa[data.EOS]
+    assert p2g[data.UNK] == mg.GEMMA_UNK == _GEMMA_UNK and not is_aa[data.UNK]
+    assert p2g[data.MASK] == mg.GEMMA_MASK == _GEMMA_MASK and not is_aa[data.MASK]
 
     # per-letter mapping for "MAGV" -> the verified single-char piece ids
     for letter, gid in (("M", 236792), ("A", 236776), ("G", 236823), ("V", 236847)):
@@ -117,23 +121,25 @@ def test_protein_to_gemma_map_and_is_aa(gemma4_available):
 def test_remap_train_unclipped_eval_restricted(gemma4_available):
     if not gemma4_available:
         pytest.skip("Gemma arms run under `ml`")
+    import models_gemma as mg
     torch.manual_seed(0)
     stub = _SmallStub()
     model = _small_letter_model(vocab=stub.max_id + 4)
     ids = torch.randint(data.AA_MIN, data.AA_MAX, (2, 12))
     aa = model.aa_col_mask
+    neg = mg.GemmaLetterMLM.NEG
 
     model.train()
     tr = model(ids)
     assert tr.shape == (2, 12, 64)
     # nothing is clipped in train mode: every column (incl. non-AA) is finite & not -1e4
     assert torch.isfinite(tr).all()
-    assert (tr[..., ~aa] > mg.GemmaLetterMLM.NEG / 2).all(), "non-AA columns clipped in TRAIN"
+    assert (tr[..., ~aa] > neg / 2).all(), "non-AA columns clipped in TRAIN"
 
     model.eval()
     ev = model(ids)
     assert torch.isfinite(ev[..., aa]).all()              # AA columns finite
-    assert (ev[..., ~aa] <= mg.GemmaLetterMLM.NEG + 1).all(), "non-AA not clipped in EVAL"
+    assert (ev[..., ~aa] <= neg + 1).all(), "non-AA not clipped in EVAL"
 
 
 # --------------------------------------------------------------------------- #
@@ -162,18 +168,25 @@ def test_unk_target_does_not_spike_train_loss(gemma4_available):
 
 
 # --------------------------------------------------------------------------- #
-# 4. Factory path + packing isolation (uses the real tokenizer; skips if unavailable).
+# 4. Factory path + packing isolation (uses the real tokenizer; skips only if it is
+#    genuinely unavailable — a pre-check, so real build/forward regressions still FAIL).
 # --------------------------------------------------------------------------- #
 def test_factory_forward_shape_and_packing(gemma4_available, cpu_device):
     if not gemma4_available:
         pytest.skip("Gemma arms run under `ml`")
+    import models_gemma as mg
     import models
-    try:
-        model, forward_fn, meta = models.build_model(
-            "gemma-letter", "matched-small", device=cpu_device, attn_impl="eager")
-    except Exception as e:                                # e.g. tokenizer not cached offline
-        pytest.skip(f"gemma-letter factory needs the Gemma tokenizer: {e}")
 
+    # Pre-check ONLY the tokenizer dependency: if the Gemma tokenizer cannot be loaded
+    # (offline / not cached), skip; otherwise any build_model failure below is a REAL bug.
+    from transformers import AutoTokenizer
+    try:
+        AutoTokenizer.from_pretrained("google/gemma-4-E2B")
+    except Exception as e:                                # noqa: BLE001 - tokenizer fetch only
+        pytest.skip(f"Gemma tokenizer unavailable offline: {type(e).__name__}: {e}")
+
+    model, forward_fn, meta = models.build_model(
+        "gemma-letter", "matched-small", device=cpu_device, attn_impl="eager")
     assert meta["arm"] == "gemma-letter" and meta["is_causal"] is False
     assert meta["keep_everything"] is True and meta["gemma_vocab_size"] == mg.GEMMA_FULL_VOCAB
     assert all(p.device.type == "cpu" for p in model.parameters())
