@@ -195,12 +195,16 @@ def load_runs():
             "forecast": forecast,
         })
     # Hide tiny smoke/validation runs (9M-55M) and aborted run-checks; show only the real
-    # >=0.5B comparison runs that actually trained (>=100 steps) plus anything live now.
+    # >=0.5B comparison runs that actually trained (>=1000 steps) plus anything live now.
+    # A run that was deliberately STOPPED (or crashed -> "stale") but logged real training is
+    # still valid comparison data, so terminal statuses are kept when they have >=1000 steps;
+    # only running runs are shown regardless of step count.
     MIN_PARAMS = 5e8
+    TERMINAL_SHOWN = ("done", "stopped", "stale")
     runs = [r for r in runs
             if (r.get("n_params") or 0) >= MIN_PARAMS
             and (r.get("status") == "running"
-                 or (r.get("status") == "done" and (r.get("latest_step") or 0) >= 1000))]
+                 or (r.get("status") in TERMINAL_SHOWN and (r.get("latest_step") or 0) >= 1000))]
     # Stable order: group by arm (ARMS order), then by run_id.
     runs.sort(key=lambda r: (ARMS.index(r["arm"]) if r["arm"] in ARMS else 99, r["run_id"]))
     return runs
