@@ -39,8 +39,18 @@ class ClusteredPackedMLM(PackedMLM):
     def __init__(self, cfg: PackedConfig, cluster_offsets, cluster_members,
                  members_per_cluster: int = 8, min_members: int | None = None):
         super().__init__(cfg)                                  # loads PackedCorpus(cfg.prefix)
-        self.coff = np.ascontiguousarray(cluster_offsets, dtype=np.int64)
-        self.cmem = np.ascontiguousarray(cluster_members, dtype=np.int64)
+        # Validate integrality on the RAW inputs BEFORE casting to int64 — otherwise a fractional
+        # value (e.g. 2.7) would be silently truncated to 2 and pass every check below, moving a
+        # cluster boundary or a row id. Accept integer dtypes and integral-valued floats only.
+        def _as_int_array(x, name):
+            a = np.asarray(x)
+            if not np.issubdtype(a.dtype, np.integer):
+                if not (np.issubdtype(a.dtype, np.floating)
+                        and np.all(np.isfinite(a)) and np.all(a == np.floor(a))):
+                    raise ValueError(f"{name} must be integer-valued (got dtype {a.dtype})")
+            return np.ascontiguousarray(a, dtype=np.int64)
+        self.coff = _as_int_array(cluster_offsets, "cluster_offsets")
+        self.cmem = _as_int_array(cluster_members, "cluster_members")
         # --- CSR validity: a malformed index silently mis-samples (negative members index from
         # the END of the store via numpy) or crashes later, so validate strictly up front. ---
         if self.coff.ndim != 1 or self.coff.size < 2:

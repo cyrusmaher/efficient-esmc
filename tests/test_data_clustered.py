@@ -113,3 +113,13 @@ def test_malformed_csr_offsets_rejected(tmp_path):
     badend = offsets.copy(); badend[-1] = offsets[-1] + 7
     with pytest.raises(ValueError):
         dc.ClusteredPackedMLM(cfg, badend, members, members_per_cluster=8)
+    # FRACTIONAL (non-integral) inputs must be rejected, not silently truncated
+    frac_off = offsets.astype(np.float64); frac_off[5] += 0.5
+    with pytest.raises(ValueError):
+        dc.ClusteredPackedMLM(cfg, frac_off, members, members_per_cluster=8)
+    frac_mem = members.astype(np.float64); frac_mem[0] = 2.7
+    with pytest.raises(ValueError):
+        dc.ClusteredPackedMLM(cfg, offsets, frac_mem, members_per_cluster=8)
+    # integral-valued floats (e.g. from a parquet/np pipeline) are fine
+    dc.ClusteredPackedMLM(cfg, offsets.astype(np.float64), members.astype(np.float64),
+                          members_per_cluster=8)
