@@ -52,16 +52,21 @@ def test_letterinit_seeds_rows_and_is_param_matched(gemma4_available):
 
     hidden = cfg.hidden_size
     ple_dim = cfg.num_hidden_layers * cfg.hidden_size_per_layer_input
-    stub = _SmallStub()
-    Vfull = stub.max_id + 10
-    # Fake pretrained tables; row g is filled with the constant g so we can verify the copy.
-    pre_embed = torch.stack([torch.full((hidden,), float(g)) for g in range(Vfull)])
-    pre_ple = torch.stack([torch.full((ple_dim,), float(g) * 0.5) for g in range(Vfull)])
+    stub = _SmallStub()   # maps AA/ambiguity letters to ids 5..~32, all < the 64-token vocab
 
-    # snapshot an UNUSED padded row (33..63) to confirm it is NOT touched by seeding
-    pad_row = model.body.embed_tokens.weight[40].detach().clone()
+    # Make each SOURCE row identifiable: fill row g of the (pre-_init_io) embed/PLE with g.
+    # _gather_letter_rows reads these by the mapped Gemma id; the stub ids are < 64 so the
+    # model's own 64-vocab tables stand in for the full pretrained tables.
+    with torch.no_grad():
+        for g in range(model.body.embed_tokens.weight.shape[0]):
+            model.body.embed_tokens.weight[g].fill_(float(g))
+        for g in range(model.body.embed_tokens_per_layer.weight.shape[0]):
+            model.body.embed_tokens_per_layer.weight[g].fill_(float(g) * 0.5)
 
-    model._seed_io_from_letters(pre_embed, pre_ple, tokenizer=stub)
+    rows = model._gather_letter_rows(stub)   # gather BEFORE rebuilding I/O
+    model._init_io()                          # fresh random protein I/O
+    pad_row = model.body.embed_tokens.weight[40].detach().clone()  # an UNUSED padded row
+    model._apply_letter_rows(rows)            # seed from gathered rows
 
     p2g, _ = mg.build_protein_to_gemma(tokenizer=stub)
     ie = model.body.embed_tokens.weight
@@ -83,7 +88,7 @@ def test_letterinit_seeds_rows_and_is_param_matched(gemma4_available):
         pid = data.TOK2ID[amb]; gid = p2g[pid]
         assert torch.allclose(ie[pid], torch.full((hidden,), float(gid)))
 
-    # unused padded row 40 untouched
+    # unused padded row 40 untouched by seeding
     assert torch.equal(model.body.embed_tokens.weight[40], pad_row), "padded row was modified"
 
 

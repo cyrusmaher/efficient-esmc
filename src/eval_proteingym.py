@@ -413,7 +413,10 @@ def _forward_fn_from_factory_ckpt(ckpt: dict, device: str):
     from models import build_model
     arm = ckpt["arm"]
     size = ckpt.get("size", "matched-small")
-    build_arm = "gemma-scratch" if arm == "gemma-pretrained" else arm
+    # gemma-pretrained AND gemma-letterinit share gemma-scratch's exact 64-vocab architecture
+    # (they differ only in INIT, which the trained state_dict overwrites), so rebuild the
+    # scratch variant — avoids downloading/seeding the 28GB E2B base just to overwrite it.
+    build_arm = "gemma-scratch" if arm in ("gemma-pretrained", "gemma-letterinit") else arm
     model, _fwd, _meta = build_model(build_arm, size, device)
     model.load_state_dict(ckpt["model"])   # CPU tensors copied onto the model's device
     model = model.eval()
