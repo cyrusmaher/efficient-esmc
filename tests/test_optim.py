@@ -60,12 +60,16 @@ def test_build_optimizers_muon_steps_and_roundtrips(gemma4_available):
     optimizers, set_lr_mult = optim.build_optimizers(model, _cfg(optimizer="muon"))
     assert len(optimizers) == 2  # Muon + AdamW
 
-    # WSD multiplier scales every group off base_lr
+    # WSD multiplier scales every group off its construction-time peak LR
+    peaks = [[g["lr"] for g in o.param_groups] for o in optimizers]
     set_lr_mult(0.5)
-    for opt in optimizers:
-        for g in opt.param_groups:
-            assert abs(g["lr"] - g["base_lr"] * 0.5) < 1e-12
+    for o, pk in zip(optimizers, peaks):
+        for g, p in zip(o.param_groups, pk):
+            assert abs(g["lr"] - p * 0.5) < 1e-12
     set_lr_mult(1.0)
+    for o, pk in zip(optimizers, peaks):
+        for g, p in zip(o.param_groups, pk):
+            assert abs(g["lr"] - p) < 1e-12
 
     # a few steps reduce a toy MLM loss
     B, T = 2, 16
@@ -90,6 +94,28 @@ def test_build_optimizers_muon_steps_and_roundtrips(gemma4_available):
     opt2, _ = optim.build_optimizers(model2, _cfg(optimizer="muon"))
     for o, sd in zip(opt2, states):
         o.load_state_dict(sd)  # must not raise
+
+
+def test_set_lr_mult_survives_load_state_dict(gemma4_available):
+    # Regression (roborev job 87): optimizer.load_state_dict replaces param_groups on resume;
+    # set_lr_mult must keep working (it reads peak LRs from its closure, not g["base_lr"]) and
+    # must restore the CONSTRUCTION peak, not the decayed lr saved in the checkpoint.
+    if not gemma4_available:
+        pytest.skip("Gemma arms run under `ml`")
+    import optim
+    torch.manual_seed(0)
+    src = _small_gemma()
+    src_opts, src_set = optim.build_optimizers(src, _cfg(optimizer="muon"))
+    src_set(0.3)  # decay the source LRs (muon group now 0.02*0.3 = 0.006) before "saving"
+
+    dst = _small_gemma()
+    dst_opts, dst_set = optim.build_optimizers(dst, _cfg(optimizer="muon"))
+    for d, s in zip(dst_opts, src_opts):
+        d.load_state_dict(s.state_dict())   # resume: param_groups replaced (lr now 0.006)
+
+    dst_set(1.0)  # must NOT KeyError, and must restore the construction peak (0.02), not 0.006
+    muon_lrs = [g["lr"] for g in dst_opts[0].param_groups]
+    assert all(abs(lr - 0.02) < 1e-9 for lr in muon_lrs), f"peak not restored from closure: {muon_lrs}"
 
 
 def test_build_optimizers_adamw_single(gemma4_available):

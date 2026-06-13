@@ -93,13 +93,16 @@ def build_optimizers(model, cfg):
     else:
         raise ValueError(f"unknown optimizer '{cfg.optimizer}' (expected 'adamw' or 'muon')")
 
-    for opt in optimizers:                 # record base lr for the shared WSD multiplier
-        for g in opt.param_groups:
-            g["base_lr"] = g["lr"]
+    # Capture the construction-time peak LRs in the CLOSURE, NOT in the param_groups dict:
+    # optimizer.load_state_dict() REPLACES param_groups on resume, so a g["base_lr"] key would be
+    # dropped (especially for an older single-"optimizer" checkpoint that never had it) and
+    # set_lr_mult would KeyError on the first resumed step. The closure list is immune to
+    # load_state_dict and stays the correct peak across resume.
+    base_lrs = [[g["lr"] for g in opt.param_groups] for opt in optimizers]
 
     def set_lr_mult(mult: float):
-        for opt in optimizers:
-            for g in opt.param_groups:
-                g["lr"] = g["base_lr"] * mult
+        for opt, group_base in zip(optimizers, base_lrs):
+            for g, b in zip(opt.param_groups, group_base):
+                g["lr"] = b * mult
 
     return optimizers, set_lr_mult

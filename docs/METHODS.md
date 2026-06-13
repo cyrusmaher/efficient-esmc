@@ -104,7 +104,8 @@ gathers, not matmuls) plus all norm/bias/scalar params (weight_decay 0 on the 1D
 and momentum stay fp32. **Gradient accumulation** (`--grad_accum K`) to effective batch ~256–512
 (`--steps`/`--warmup` count optimizer steps). The single-AdamW path (`--optimizer adamw`) is retained for
 the optimizer ablation. Adopting this is a **fresh re-run of all arms** with a re-tuned LR (Muon ~0.02,
-AdamW group ~3e-4; the AdamW-only ablation scales by √batch off 4e-4@batch-12 → ~1.4e-3 @ eff-256). The
+AdamW group ~3e-4; the AdamW-only ablation scales by √batch off 4e-4@batch-12 → ~1.85e-3 @ eff-256,
+sweep ~1.4–2.3e-3). The
 LR is UNTUNED for proteins — sweep `--muon_lr` before freezing the matched value.
 
 µP LR transfer (proxy d=512/L=16; LR ∝ 1/width·1/√depth, constant LR×WD product) still applies to the
