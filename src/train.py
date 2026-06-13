@@ -68,6 +68,39 @@ class RunLogger:
             f.write(json.dumps(rec) + "\n")
 
 
+def save_checkpoint(path: str, model, opt, step: int, tokens_seen: int, extra: dict) -> bool:
+    """Atomically write a ROLLING checkpoint to ``path``.
+
+    Atomic = write to ``<path>.tmp`` then ``os.replace`` (same filesystem -> atomic rename),
+    so a crash mid-write can never corrupt the last good checkpoint. Stores the model and
+    optimizer state, the NEXT step to run, tokens seen, RNG state, and ``extra`` (arm/size/
+    config/run_id) so the run can be evaluated, kept, or resumed. ``step`` is the next step
+    index (so resume starts exactly there). Returns True on success; on failure it logs a
+    warning, cleans up the tmp file, and returns False — a failed save must never kill a run.
+    """
+    tmp = path + ".tmp"
+    try:
+        torch.save({
+            "model": model.state_dict(),
+            "optimizer": opt.state_dict(),
+            "step": int(step),
+            "tokens_seen": int(tokens_seen),
+            "torch_rng": torch.get_rng_state(),
+            "cuda_rng": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+            **extra,
+        }, tmp)
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        print(f"[ckpt] WARNING: save to {path} failed: {type(e).__name__}: {e}")
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
 # --------------------------------------------------------------------------------------
 # LR schedule: short linear warmup, then cosine decay to 10% of peak (WSD-ish, smoke scale).
 # --------------------------------------------------------------------------------------
@@ -113,6 +146,15 @@ def main():
                    help="after training, run ProteinGym (wt-marginal, 20 assays) on the final "
                         "in-memory model and write runs/<run_id>/proteingym.json. Optional + "
                         "non-fatal: failures are logged, not raised.")
+    p.add_argument("--ckpt_every", type=int, default=2000,
+                   help="save a ROLLING runs/<run_id>/latest.pt every N steps (+ once at the "
+                        "end); 0 disables. Holds model+optimizer+step+rng+arm/size/config, so "
+                        "the run can be evaluated at its latest state, kept, or resumed.")
+    p.add_argument("--resume", default="",
+                   help="path to a latest.pt to resume from: restores model+optimizer+step+rng "
+                        "and continues the LR schedule. The loader samples i.i.d. with "
+                        "replacement, so it is re-seeded (seed+start_step) to draw fresh, "
+                        "statistically-equivalent batches rather than replay the same prefix.")
     cfg = p.parse_args()
 
     torch.manual_seed(cfg.seed)
@@ -154,6 +196,33 @@ def main():
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, betas=(0.9, 0.95),
                             weight_decay=cfg.weight_decay)
 
+    ckpt_path = os.path.join(logger.dir, "latest.pt")
+
+    # --- resume (optional) -------------------------------------------------------------
+    # Restore model+optimizer+step+RNG and continue the LR schedule from start_step. Because
+    # the loader samples i.i.d. WITH REPLACEMENT (no epoch/position), we don't replay batches;
+    # we re-seed it (below) so it draws fresh, statistically-equivalent samples.
+    start_step, tokens_seen = 0, 0
+    if cfg.resume:
+        ckpt = torch.load(cfg.resume, map_location=device)
+        model.load_state_dict(ckpt["model"])
+        if "optimizer" in ckpt:
+            opt.load_state_dict(ckpt["optimizer"])
+        start_step = int(ckpt.get("step", 0))
+        tokens_seen = int(ckpt.get("tokens_seen", 0))
+        if ckpt.get("torch_rng") is not None:
+            torch.set_rng_state(ckpt["torch_rng"].to("cpu", torch.uint8))
+        if ckpt.get("cuda_rng") is not None and torch.cuda.is_available():
+            # map_location may have moved these onto CUDA; set_rng_state_all wants CPU ByteTensors.
+            torch.cuda.set_rng_state_all([s.to("cpu", torch.uint8) for s in ckpt["cuda_rng"]])
+        if start_step >= cfg.steps:
+            print(f"[resume] {cfg.resume} is already at step {start_step} >= "
+                  f"--steps {cfg.steps}; nothing to do.")
+        else:
+            print(f"[resume] {cfg.resume}: continuing from step {start_step} "
+                  f"(tokens_seen={tokens_seen}) to {cfg.steps}")
+    loader_seed = cfg.seed + start_step   # fresh i.i.d. draws on resume; == cfg.seed when fresh
+
     # Loader selection. Both produce dict batches the factory's forward_fn handles:
     #   * streaming -> {input_ids, labels, attention_mask (B,T) bool}  (token count = mask.sum)
     #   * packed    -> {input_ids, labels, seq_id (B,T) int, key_padding_mask (B,T) bool}
@@ -163,11 +232,11 @@ def main():
     if cfg.loader == "packed":
         from data_packed import make_packed_loader  # noqa: E402
         loader = make_packed_loader(cfg.data, batch_size=cfg.batch_size, max_len=cfg.max_len,
-                                    mask_rate=cfg.mask_rate, seed=cfg.seed,
+                                    mask_rate=cfg.mask_rate, seed=loader_seed,
                                     num_workers=cfg.num_workers)
     else:
         data_cfg = MLMConfig(fasta_path=cfg.data, max_len=cfg.max_len, mask_rate=cfg.mask_rate,
-                             seed=cfg.seed)
+                             seed=loader_seed)
         loader = make_loader(data_cfg, batch_size=cfg.batch_size, num_workers=cfg.num_workers)
 
     print(f"[setup] loader={cfg.loader} data={cfg.data} batch={cfg.batch_size} "
@@ -178,9 +247,9 @@ def main():
     it = iter(loader)
     t0 = time.time()
     losses = []
-    tokens_seen = 0
+    # NOTE: tokens_seen is seeded from the resume checkpoint above (0 for a fresh run).
     try:
-        for step in range(cfg.steps):
+        for step in range(start_step, cfg.steps):
             try:
                 batch = next(it)
             except StopIteration:
@@ -203,10 +272,10 @@ def main():
                 f"padding not excluded or a 3D mask was summed")
             tokens_seen += real_tokens
 
-            # First-batch only: observed mask rate must be within +/-3pp of cfg.mask_rate.
-            # Targets are labels != -100, measured over REAL tokens minus the 2 special
-            # tokens per sequence (<cls>/<eos>) which are never maskable.
-            if step == 0:
+            # First processed batch (step==start_step, so it also fires on a resumed run):
+            # observed mask rate must be within +/-3pp of cfg.mask_rate. Targets are
+            # labels != -100, over REAL tokens minus the 2 specials/seq (<cls>/<eos>).
+            if step == start_step:
                 n_masked = int((labels != -100).sum().item())
                 n_seqs = count_mask.shape[0] if count_mask.dim() >= 1 else 1
                 maskable = max(real_tokens - 2 * n_seqs, 1)
@@ -237,14 +306,33 @@ def main():
                 avg = sum(losses[-cfg.log_every:]) / len(losses[-cfg.log_every:])
                 print(f"[step {step:4d}] loss={loss.item():.4f} avg={avg:.4f} lr={lr:.2e} "
                       f"tok={tokens_seen} mem={mem:.1f}GB t={wall_s:.0f}s")
+
+            # Rolling checkpoint. step+1 = the NEXT step to run, so a resume starts exactly
+            # where this left off. Atomic + non-fatal (see save_checkpoint).
+            if cfg.ckpt_every and (step + 1) % cfg.ckpt_every == 0:
+                if save_checkpoint(ckpt_path, model, opt, step + 1, tokens_seen,
+                                   {"arm": cfg.arm, "size": cfg.size,
+                                    "config": config_fields, "run_id": run_id}):
+                    print(f"[ckpt] step {step + 1} -> {ckpt_path}")
     except Exception:
         logger.set_status("failed")
         raise
 
+    # Always persist a final checkpoint (unless checkpointing is disabled) so the trained
+    # weights survive the process exit — the whole point of this run.
+    if cfg.ckpt_every:
+        if save_checkpoint(ckpt_path, model, opt, cfg.steps, tokens_seen,
+                           {"arm": cfg.arm, "size": cfg.size,
+                            "config": config_fields, "run_id": run_id}):
+            print(f"[ckpt] final -> {ckpt_path}")
+
     logger.set_status("done")
-    print(f"[done] first_loss={losses[0]:.4f} last_loss={losses[-1]:.4f} "
-          f"baseline=ln(20)={math.log(20):.3f}  "
-          f"-> {'DECREASED' if losses[-1] < losses[0] else 'NO DROP'}")
+    if losses:
+        print(f"[done] first_loss={losses[0]:.4f} last_loss={losses[-1]:.4f} "
+              f"baseline=ln(20)={math.log(20):.3f}  "
+              f"-> {'DECREASED' if losses[-1] < losses[0] else 'NO DROP'}")
+    else:
+        print("[done] no steps run (resume checkpoint already at --steps).")
 
     # --- optional ProteinGym eval on the final in-memory model (per-env; no checkpoint
     # round-trip). Non-fatal: any failure is logged and swallowed so the run still completes. ---
