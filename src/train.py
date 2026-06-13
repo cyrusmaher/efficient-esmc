@@ -68,15 +68,16 @@ class RunLogger:
             f.write(json.dumps(rec) + "\n")
 
 
-def save_checkpoint(path: str, model, opt, step: int, tokens_seen: int, extra: dict) -> bool:
+def save_checkpoint(path: str, model, optimizers, step: int, tokens_seen: int, extra: dict) -> bool:
     """Atomically write a ROLLING checkpoint to ``path``.
 
     Atomic = write to ``<path>.tmp`` then ``os.replace`` (same filesystem -> atomic rename),
-    so a crash mid-write can never corrupt the last good checkpoint. Stores the model and
-    optimizer state, the NEXT step to run, tokens seen, RNG state, and ``extra`` (arm/size/
-    config/run_id) so the run can be evaluated, kept, or resumed. ``step`` is the next step
-    index (so resume starts exactly there). Returns True on success; on failure it logs a
-    warning, cleans up the tmp file, and returns False — a failed save must never kill a run.
+    so a crash mid-write can never corrupt the last good checkpoint. Stores the model and ALL
+    optimizer states (``optimizers`` is a LIST — Muon+AdamW, or a single AdamW), the NEXT step to
+    run, tokens seen, RNG state, and ``extra`` (arm/size/optimizer_kind/run_id) so the run can be
+    evaluated, kept, or resumed. ``step`` is the next step index (so resume starts exactly there).
+    Returns True on success; on failure it logs a warning, cleans up tmp, and returns False — a
+    failed save must never kill a run.
     """
     tmp = path + ".tmp"
     try:
@@ -86,7 +87,7 @@ def save_checkpoint(path: str, model, opt, step: int, tokens_seen: int, extra: d
         on_cuda = any(p.is_cuda for p in model.parameters())
         torch.save({
             "model": model.state_dict(),
-            "optimizer": opt.state_dict(),
+            "optimizers": [o.state_dict() for o in optimizers],  # LIST: Muon+AdamW or [AdamW]
             "step": int(step),
             "tokens_seen": int(tokens_seen),
             "torch_rng": torch.get_rng_state(),
@@ -141,9 +142,24 @@ def main():
     p.add_argument("--mask_rate", type=float, default=0.15)
     p.add_argument("--steps", type=int, default=300)
     p.add_argument("--warmup", type=int, default=20)
-    p.add_argument("--lr", type=float, default=4e-4)
+    p.add_argument("--lr", type=float, default=4e-4,
+                   help="peak LR for the single-AdamW path (--optimizer adamw). Ignored for muon.")
     p.add_argument("--weight_decay", type=float, default=0.1)
     p.add_argument("--grad_clip", type=float, default=1.0)
+    # --- optimizer / gradient accumulation (next-round base = muon + grad-accum) ---
+    p.add_argument("--optimizer", default="muon", choices=["adamw", "muon"],
+                   help="NEXT-ROUND BASE 'muon' = Muon (2D body matrices) + AdamW (embeddings/PLE/"
+                        "heads + norms/scalars). 'adamw' = single AdamW over all params (old base / "
+                        "ablation; uses --lr). NOTE: muon LR is UNTUNED for proteins — sweep --muon_lr.")
+    p.add_argument("--muon_lr", type=float, default=0.02,
+                   help="LR for the Muon 2D-matrix (body) group. SWEEP target (~0.01-0.04).")
+    p.add_argument("--adamw_lr", type=float, default=3e-4,
+                   help="LR for the AdamW group (embeddings/PLE/heads/norms/scalars) under muon.")
+    p.add_argument("--muon_momentum", type=float, default=0.95)
+    p.add_argument("--muon_ns_steps", type=int, default=5)
+    p.add_argument("--grad_accum", type=int, default=1,
+                   help="micro-batches accumulated per OPTIMIZER step; effective batch = "
+                        "batch_size*grad_accum. --steps/--warmup count OPTIMIZER steps.")
     p.add_argument("--num_workers", type=int, default=6)
     p.add_argument("--log_every", type=int, default=25)
     p.add_argument("--seed", type=int, default=0)
@@ -183,6 +199,11 @@ def main():
         "mask_rate": cfg.mask_rate, "steps": cfg.steps, "warmup": cfg.warmup,
         "lr": cfg.lr, "weight_decay": cfg.weight_decay, "grad_clip": cfg.grad_clip,
         "seed": cfg.seed,
+        # optimizer / grad-accum provenance (steps/warmup count OPTIMIZER steps)
+        "optimizer": cfg.optimizer, "grad_accum": cfg.grad_accum,
+        "effective_batch": cfg.batch_size * cfg.grad_accum,
+        "muon_lr": cfg.muon_lr, "adamw_lr": cfg.adamw_lr,
+        "muon_momentum": cfg.muon_momentum, "muon_ns_steps": cfg.muon_ns_steps,
     })
     meta = {
         "run_id": run_id,
@@ -198,9 +219,16 @@ def main():
     logger = RunLogger(run_id, meta)
     print(f"[setup] run_id={run_id} log_dir={logger.dir}")
 
-    # AdamW per METHODS.md optimization (beta2=0.95).
-    opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, betas=(0.9, 0.95),
-                            weight_decay=cfg.weight_decay)
+    # Optimizer(s): 'muon' = Muon (2D body matrices) + AdamW (embeddings/PLE/heads/norms/scalars);
+    # 'adamw' = single AdamW over all params (old base / ablation). build_optimizers also returns
+    # set_lr_mult(mult), which scales every group of every optimizer by the shared WSD multiplier.
+    from optim import build_optimizers  # noqa: E402
+    assert cfg.grad_accum >= 1, "--grad_accum must be >= 1"
+    optimizers, set_lr_mult = build_optimizers(model, cfg)
+    _lrdesc = (f"muon_lr={cfg.muon_lr} adamw_lr={cfg.adamw_lr}" if cfg.optimizer == "muon"
+               else f"lr={cfg.lr}")
+    print(f"[setup] optimizer={cfg.optimizer} grad_accum={cfg.grad_accum} "
+          f"effective_batch={cfg.batch_size * cfg.grad_accum} {_lrdesc}")
 
     ckpt_path = os.path.join(logger.dir, "latest.pt")
 
@@ -219,9 +247,25 @@ def main():
                 "--resume requires --loader packed (i.i.d. with-replacement sampling). The "
                 "streaming loader is file-ordered; resuming it would replay the corpus prefix.")
         ckpt = torch.load(cfg.resume, map_location=device)
+        # A Muon run cannot continue an AdamW checkpoint (or vice-versa): the optimizer state
+        # shapes/semantics differ. Refuse on mismatch rather than silently mis-load.
+        ck_kind = ckpt.get("optimizer_kind")
+        if ck_kind is not None and ck_kind != cfg.optimizer:
+            raise SystemExit(
+                f"--resume optimizer mismatch: checkpoint was trained with '{ck_kind}', but "
+                f"--optimizer is '{cfg.optimizer}'. Re-run with --optimizer {ck_kind}.")
         model.load_state_dict(ckpt["model"])
-        if "optimizer" in ckpt:
-            opt.load_state_dict(ckpt["optimizer"])
+        # New checkpoints store a LIST under "optimizers"; older ones a single AdamW "optimizer".
+        opt_states = ckpt.get("optimizers")
+        if opt_states is None and "optimizer" in ckpt:
+            opt_states = [ckpt["optimizer"]]
+        if opt_states is not None:
+            if len(opt_states) != len(optimizers):
+                raise SystemExit(
+                    f"--resume: checkpoint has {len(opt_states)} optimizer state(s) but "
+                    f"--optimizer {cfg.optimizer} builds {len(optimizers)}.")
+            for o, sd in zip(optimizers, opt_states):
+                o.load_state_dict(sd)
         start_step = int(ckpt.get("step", 0))
         tokens_seen = int(ckpt.get("tokens_seen", 0))
         if ckpt.get("torch_rng") is not None:
@@ -254,79 +298,95 @@ def main():
         loader = make_loader(data_cfg, batch_size=cfg.batch_size, num_workers=cfg.num_workers)
 
     print(f"[setup] loader={cfg.loader} data={cfg.data} batch={cfg.batch_size} "
-          f"max_len={cfg.max_len} steps={cfg.steps} lr={cfg.lr} "
+          f"max_len={cfg.max_len} steps={cfg.steps} (optimizer steps) "
           f"baseline ln(20)={math.log(20):.3f} nats")
 
     model.train()
     it = iter(loader)
     t0 = time.time()
     losses = []
+    accum = cfg.grad_accum
     # NOTE: tokens_seen is seeded from the resume checkpoint above (0 for a fresh run).
+    # The OUTER loop counts OPTIMIZER steps; each does `accum` micro-batch forward/backwards.
     try:
         for step in range(start_step, cfg.steps):
-            try:
-                batch = next(it)
-            except StopIteration:
-                it = iter(loader)
-                batch = next(it)
-            batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()
-                     if isinstance(v, torch.Tensor)}
-            labels = batch["labels"]
-            # Real-token count per batch. Streaming: 2D bool attention_mask. Packed: 2D bool
-            # key_padding_mask (NOT a 3D attention_mask — see data_packed.py). Never B*L*L.
-            count_mask = batch.get("attention_mask")
-            if count_mask is None:
-                count_mask = batch["key_padding_mask"]
-            real_tokens = int(count_mask.sum().item())
-            # Guardrail: the per-step real-token count must EXCLUDE padding (count_mask is a
-            # 2D bool padding/key-padding mask, True=real). It can never reach B*L (all real)
-            # unless every row is full, and never the B*L*L footgun (3D mask summed by mistake).
-            assert 0 < real_tokens <= count_mask.numel(), (
-                f"real-token count {real_tokens} outside (0, {count_mask.numel()}] — "
-                f"padding not excluded or a 3D mask was summed")
-            tokens_seen += real_tokens
+            # Shared WSD multiplier (warmup + cosine-to-10%), on optimizer steps. peak_lr=1.0 so
+            # lr_at returns the schedule fraction; set_lr_mult scales every group of every
+            # optimizer by it, preserving the Muon:AdamW ratio.
+            mult = lr_at(step, 1.0, cfg.warmup, cfg.steps)
+            set_lr_mult(mult)
+            for opt in optimizers:
+                opt.zero_grad(set_to_none=True)
 
-            # First processed batch (step==start_step, so it also fires on a resumed run):
-            # observed mask rate must be within +/-3pp of cfg.mask_rate. Targets are
-            # labels != -100, over REAL tokens minus the 2 specials/seq (<cls>/<eos>).
-            if step == start_step:
-                n_masked = int((labels != -100).sum().item())
-                n_seqs = count_mask.shape[0] if count_mask.dim() >= 1 else 1
-                maskable = max(real_tokens - 2 * n_seqs, 1)
-                obs_rate = n_masked / maskable
-                assert abs(obs_rate - cfg.mask_rate) <= 0.03, (
-                    f"observed mask rate {obs_rate:.3f} differs from cfg.mask_rate "
-                    f"{cfg.mask_rate:.3f} by > 3pp on the first batch")
+            micro_loss_sum = 0.0
+            for micro in range(accum):
+                try:
+                    batch = next(it)
+                except StopIteration:
+                    it = iter(loader)
+                    batch = next(it)
+                batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()
+                         if isinstance(v, torch.Tensor)}
+                labels = batch["labels"]
+                # Real-token count per micro-batch. Streaming: 2D bool attention_mask. Packed:
+                # 2D bool key_padding_mask (NOT a 3D attention_mask). Never B*L*L. Summed across
+                # micros so tokens_seen is the true tokens processed this optimizer step.
+                count_mask = batch.get("attention_mask")
+                if count_mask is None:
+                    count_mask = batch["key_padding_mask"]
+                real_tokens = int(count_mask.sum().item())
+                assert 0 < real_tokens <= count_mask.numel(), (
+                    f"real-token count {real_tokens} outside (0, {count_mask.numel()}] — "
+                    f"padding not excluded or a 3D mask was summed")
+                tokens_seen += real_tokens
 
-            lr = lr_at(step, cfg.lr, cfg.warmup, cfg.steps)
-            for g in opt.param_groups:
-                g["lr"] = lr
+                # First processed micro-batch of the run (fires once, also on a resumed run):
+                # observed mask rate must be within +/-3pp of cfg.mask_rate. Targets are
+                # labels != -100, over REAL tokens minus the 2 specials/seq (<cls>/<eos>).
+                if step == start_step and micro == 0:
+                    n_masked = int((labels != -100).sum().item())
+                    n_seqs = count_mask.shape[0] if count_mask.dim() >= 1 else 1
+                    maskable = max(real_tokens - 2 * n_seqs, 1)
+                    obs_rate = n_masked / maskable
+                    assert abs(obs_rate - cfg.mask_rate) <= 0.03, (
+                        f"observed mask rate {obs_rate:.3f} differs from cfg.mask_rate "
+                        f"{cfg.mask_rate:.3f} by > 3pp on the first batch")
 
-            with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
-                logits = forward_fn(batch)                # (B, T, vocab)
-                loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)),
-                                       labels.reshape(-1), ignore_index=-100)
+                with torch.autocast(device_type="cuda", dtype=torch.bfloat16):
+                    logits = forward_fn(batch)                # (B, T, vocab)
+                    loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)),
+                                           labels.reshape(-1), ignore_index=-100)
+                # Scale by 1/accum so the summed grad ~ the mean over the effective batch. (Applied
+                # identically to every arm; with variable per-micro masked counts it's not the exact
+                # token-pooled mean, a small systematic effect that cancels in the comparison.)
+                (loss / accum).backward()
+                micro_loss_sum += loss.item()
 
-            opt.zero_grad(set_to_none=True)
-            loss.backward()
+            # Clip AFTER accumulation (sees the full effective-batch grad, all optimizers' params),
+            # then step every optimizer (Muon + AdamW, or just AdamW).
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
-            opt.step()
+            for opt in optimizers:
+                opt.step()
 
-            losses.append(loss.item())
+            step_loss = micro_loss_sum / accum
+            losses.append(step_loss)
             if step % cfg.log_every == 0 or step == cfg.steps - 1:
                 wall_s = time.time() - t0
-                logger.log(step, loss.item(), lr, tokens_seen, wall_s)
+                # log the body LR (muon_lr or lr) * schedule multiplier as the single scalar.
+                log_lr = (cfg.muon_lr if cfg.optimizer == "muon" else cfg.lr) * mult
+                logger.log(step, step_loss, log_lr, tokens_seen, wall_s)
                 mem = torch.cuda.max_memory_allocated() / 1e9
                 avg = sum(losses[-cfg.log_every:]) / len(losses[-cfg.log_every:])
-                print(f"[step {step:4d}] loss={loss.item():.4f} avg={avg:.4f} lr={lr:.2e} "
+                print(f"[step {step:4d}] loss={step_loss:.4f} avg={avg:.4f} lr={log_lr:.2e} "
                       f"tok={tokens_seen} mem={mem:.1f}GB t={wall_s:.0f}s")
 
             # Rolling checkpoint. step+1 = the NEXT step to run, so a resume starts exactly
             # where this left off. arm+size are the authoritative architecture spec (eval and
             # resume rebuild via build_model(arm, size) + load_state_dict). Atomic + non-fatal.
             if cfg.ckpt_every and (step + 1) % cfg.ckpt_every == 0:
-                if save_checkpoint(ckpt_path, model, opt, step + 1, tokens_seen,
-                                   {"arm": cfg.arm, "size": cfg.size, "run_id": run_id}):
+                if save_checkpoint(ckpt_path, model, optimizers, step + 1, tokens_seen,
+                                   {"arm": cfg.arm, "size": cfg.size, "run_id": run_id,
+                                    "optimizer_kind": cfg.optimizer}):
                     print(f"[ckpt] step {step + 1} -> {ckpt_path}")
     except Exception:
         logger.set_status("failed")
@@ -336,8 +396,9 @@ def main():
     # actually ran steps. Saving when start_step >= cfg.steps (a resume already at/past target)
     # would write step=cfg.steps and move the checkpoint's step metadata BACKWARDS.
     if cfg.ckpt_every and start_step < cfg.steps:
-        if save_checkpoint(ckpt_path, model, opt, cfg.steps, tokens_seen,
-                           {"arm": cfg.arm, "size": cfg.size, "run_id": run_id}):
+        if save_checkpoint(ckpt_path, model, optimizers, cfg.steps, tokens_seen,
+                           {"arm": cfg.arm, "size": cfg.size, "run_id": run_id,
+                            "optimizer_kind": cfg.optimizer}):
             print(f"[ckpt] final -> {ckpt_path}")
 
     logger.set_status("done")
