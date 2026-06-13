@@ -401,15 +401,22 @@ def _forward_fn_from_factory_ckpt(ckpt: dict, device: str):
 
     train.py checkpoints store `arm` + `size`, which are the AUTHORITATIVE architecture spec:
     build_model(arm, size) reconstructs the exact model (so we never depend on serializing a
-    full HF config). We then load the trained `model` state_dict over it. This is uniform
-    across all arms and is why the checkpoint need not (and does not) carry a model config.
+    full HF config). We then load the trained `model` state_dict over it.
+
+    Two costs are avoided (per the review of 8a1e8c1):
+      * The caller loads `ckpt` on CPU, so its AdamW optimizer state never touches the GPU.
+      * `gemma-pretrained` shares `gemma-scratch`'s architecture (they differ only in init), so
+        we build the SCRATCH variant — the trained state_dict is about to overwrite everything,
+        so downloading/loading the 28GB HF base would be pure waste (and needs cache/network).
+        (`gemma-letter` keeps its own builder, which does load the base; noted as a known cost.)
     """
     from models import build_model
     arm = ckpt["arm"]
     size = ckpt.get("size", "matched-small")
-    model, _fwd, _meta = build_model(arm, size, device)
-    model.load_state_dict(ckpt["model"])
-    model = model.to(device).eval()
+    build_arm = "gemma-scratch" if arm == "gemma-pretrained" else arm
+    model, _fwd, _meta = build_model(build_arm, size, device)
+    model.load_state_dict(ckpt["model"])   # CPU tensors copied onto the model's device
+    model = model.eval()
 
     @torch.no_grad()
     def forward_fn(input_ids, attention_mask):
@@ -432,7 +439,9 @@ def _build_forward_fn(checkpoint: Optional[str], device: str,
     state_dict keys differ: ESMC `sequence_head` vs Gemma `mlm_head` vs gemma-letter `lm.*`).
     """
     if checkpoint:
-        ckpt = torch.load(checkpoint, map_location=device)
+        # CPU load: a rolling latest.pt carries AdamW optimizer state (~2x model size); keep it
+        # off the GPU. The model is rebuilt on `device` and load_state_dict copies weights over.
+        ckpt = torch.load(checkpoint, map_location="cpu")
         if isinstance(ckpt, dict) and "arm" in ckpt and "size" in ckpt and "model" in ckpt:
             return _forward_fn_from_factory_ckpt(ckpt, device)
     if arm == "esmc":
