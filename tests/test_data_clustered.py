@@ -88,7 +88,28 @@ def test_eligibility_filter_and_errors(tmp_path):
     assert ds.eligible.size == 10
     with pytest.raises(ValueError):
         dc.ClusteredPackedMLM(cfg, offsets, members, members_per_cluster=20)   # no 20-member cluster
-    # a member row index outside the store must be rejected
-    bad_members = members.copy(); bad_members[-1] = 999
+    # a member row index outside the store must be rejected (both ends)
+    bad_hi = members.copy(); bad_hi[-1] = 999
     with pytest.raises(ValueError):
-        dc.ClusteredPackedMLM(cfg, offsets, bad_members, members_per_cluster=8)
+        dc.ClusteredPackedMLM(cfg, offsets, bad_hi, members_per_cluster=8)
+    bad_neg = members.copy(); bad_neg[0] = -1            # negative -> numpy would index from the end
+    with pytest.raises(ValueError):
+        dc.ClusteredPackedMLM(cfg, offsets, bad_neg, members_per_cluster=8)
+
+
+def test_malformed_csr_offsets_rejected(tmp_path):
+    prefix = _make_store(tmp_path, n_seqs=120, seqlen=12)
+    offsets, members, per, _ = _make_clusters(120, n_clusters=10)
+    cfg = PackedConfig(prefix=prefix, max_len=64, mask_rate=0.15, seed=0, steps=10)
+    # offsets[0] != 0
+    bad0 = offsets.copy(); bad0[0] = 1
+    with pytest.raises(ValueError):
+        dc.ClusteredPackedMLM(cfg, bad0, members, members_per_cluster=8)
+    # non-monotonic offsets
+    nonmono = offsets.copy(); nonmono[5], nonmono[6] = nonmono[6], nonmono[5]
+    with pytest.raises(ValueError):
+        dc.ClusteredPackedMLM(cfg, nonmono, members, members_per_cluster=8)
+    # offsets[-1] != len(members)
+    badend = offsets.copy(); badend[-1] = offsets[-1] + 7
+    with pytest.raises(ValueError):
+        dc.ClusteredPackedMLM(cfg, badend, members, members_per_cluster=8)

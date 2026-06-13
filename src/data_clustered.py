@@ -41,6 +41,22 @@ class ClusteredPackedMLM(PackedMLM):
         super().__init__(cfg)                                  # loads PackedCorpus(cfg.prefix)
         self.coff = np.ascontiguousarray(cluster_offsets, dtype=np.int64)
         self.cmem = np.ascontiguousarray(cluster_members, dtype=np.int64)
+        # --- CSR validity: a malformed index silently mis-samples (negative members index from
+        # the END of the store via numpy) or crashes later, so validate strictly up front. ---
+        if self.coff.ndim != 1 or self.coff.size < 2:
+            raise ValueError("cluster_offsets must be 1D with >= 2 entries (>= 1 cluster)")
+        if int(self.coff[0]) != 0:
+            raise ValueError("cluster_offsets[0] must be 0 (CSR)")
+        if not bool((np.diff(self.coff) >= 0).all()):
+            raise ValueError("cluster_offsets must be nondecreasing (CSR)")
+        if int(self.coff[-1]) != self.cmem.size:
+            raise ValueError(
+                f"cluster_offsets[-1]={int(self.coff[-1])} != len(cluster_members)={self.cmem.size}")
+        if self.cmem.ndim != 1:
+            raise ValueError("cluster_members must be 1D")
+        if self.cmem.size and (int(self.cmem.min()) < 0 or int(self.cmem.max()) >= self.corpus.n_seqs):
+            raise ValueError(
+                f"cluster_members has a row index outside [0, n_seqs={self.corpus.n_seqs})")
         self.M = int(members_per_cluster)
         if self.M < 1:
             raise ValueError(f"members_per_cluster must be >= 1, got {self.M}")
@@ -51,9 +67,6 @@ class ClusteredPackedMLM(PackedMLM):
         self.eligible = np.nonzero(sizes >= floor)[0].astype(np.int64)
         if self.eligible.size == 0:
             raise ValueError(f"no clusters with >= {floor} members (max cluster size {int(sizes.max(initial=0))})")
-        # member row indices must address the store
-        if self.cmem.size and int(self.cmem.max()) >= self.corpus.n_seqs:
-            raise ValueError("cluster_members contains a row index outside the packed store")
 
     def _cluster_index_stream(self, np_rng: np.random.Generator):
         """Infinite stream of sequence ROW indices: pick an eligible cluster uniformly, draw M
