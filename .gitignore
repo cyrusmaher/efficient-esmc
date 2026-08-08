@@ -10,8 +10,16 @@ data/
 checkpoints/
 *.pt
 *.safetensors
+*.npz
+*.pid
 wandb/
 runs/
+logs/
+reports/
+quant_artifacts/
+runs_invalid/
+runs_lrfinder/
+runs_smoke/
 *.log
 
 # python

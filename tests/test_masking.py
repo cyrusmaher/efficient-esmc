@@ -1,27 +1,31 @@
-"""MLM masking tests — the BERT 15% / 80-10-10 contract for both loaders.
+"""MLM masking tests — the 15% masking contract for BOTH strategies, on both loaders.
 
-Pure CPU, no CUDA, tiny synthetic inputs (the GPU is busy with the 2B run). Nothing
-here allocates a tensor on a device other than the default CPU, instantiates a model,
-or downloads anything, so it is collected and run by a bare ``pytest`` under either env.
+Two corruption strategies are exercised:
+  * ``mask``  (DEFAULT, = ESMC): every selected residue -> <mask> (pure-[MASK], no corruption).
+  * ``bert``  (= ESM-1b/ESM-2/BERT): of the selected, 80% -> <mask>, 10% -> a random std AA,
+    10% left unchanged.
+
+Pure CPU, no CUDA, tiny synthetic inputs (the GPU is busy with the 2B run). Nothing here
+allocates a tensor on a non-CPU device, instantiates a model, or downloads anything, so it is
+collected and run by a bare ``pytest`` under either env.
 
 Env routing: every test here is PURE (torch + numpy + ``src/data.py`` / ``src/data_packed.py``,
 which import neither ``esm`` nor ``transformers``), so they run identically under BOTH
 ``/home/cyrus/miniconda3/envs/ml/bin/python`` and
-``/home/cyrus/miniconda3/envs/protein-esm/bin/python``. None require ``esm``, so none use
-``pytest.importorskip('esm')`` — there is no ESMC-only test in this file.
+``/home/cyrus/miniconda3/envs/protein-esm/bin/python``.
 
-What is asserted, over a LARGE sample of masked positions:
+What is asserted, over a LARGE sample of masked positions, for EACH strategy:
   * masked fraction of residue positions ~= 15% (within tolerance over the sample);
-  * the 80/10/10 split (<mask> / random std-AA / unchanged) holds approximately;
+  * STRATEGY SPLIT: ``mask`` -> 100% <mask>; ``bert`` -> ~80/10/10 (<mask> / random std-AA / unchanged);
   * labels are -100 everywhere except selected positions, where label == original id;
   * <cls>/<pad>/<eos>/<mask> are NEVER labeled and never *chosen* as a target;
-  * random-replacement ids are always standard AAs in [4, 24);
-  * no trivial leak: at a masked position the input is <mask>, a random std AA, or — only
-    for the intended ~10% unchanged slice — the original token; nothing else.
+  * any non-mask target input is a standard AA in [4, 24) (never a special / out-of-range id);
+  * no trivial leak: a non-target position is byte-identical to the original; for ``mask`` the
+    answer is NEVER visible at a target, for ``bert`` it is visible only on the intended ~10% slice.
 
 The bug guarded here (history item (d)): masking that leaks / uses the wrong rate / masks
-special tokens. Sample sizes are sized so the statistical bands are tight but flake-free
-under a fixed seed.
+special tokens / silently ignores the strategy flag. Sample sizes are sized so the statistical
+bands are tight but flake-free under a fixed seed.
 """
 from __future__ import annotations
 
@@ -45,7 +49,7 @@ import data_packed  # noqa: E402
 # data_packed reuses data.mask_tokens verbatim (imported at module load), so the two
 # loaders share ONE masking implementation. We assert that here (so a future fork that
 # silently diverges the two masking paths trips a test) and then sample heavily from
-# both the direct function and each loader.
+# both the direct function and each loader, under both strategies.
 RESIDUE_SPECIALS = data.SPECIAL_IDS  # {CLS, PAD, EOS, MASK}
 
 
@@ -58,8 +62,9 @@ def _accumulate(input_ids, labels, ids, stats):
     """Fold one (input_ids, labels, original ids) triple into the running stats Counter.
 
     Records, per maskable residue position: whether it was selected (label != -100), and
-    if so which of the three 80/10/10 outcomes it took. Also bookkeeps non-target leakage
-    and special-token violations. ``ids`` is the ORIGINAL (pre-mask) token list.
+    if so which outcome it took (mask / unchanged / random-AA). Also bookkeeps non-target
+    leakage and special-token violations. ``ids`` is the ORIGINAL (pre-mask) token list.
+    Strategy-agnostic: under ``mask`` everything lands in the ``mask80`` bucket.
     """
     assert len(input_ids) == len(labels) == len(ids)
     last = len(ids) - 1
@@ -86,18 +91,18 @@ def _accumulate(input_ids, labels, ids, stats):
         if lab in RESIDUE_SPECIALS:
             stats["label_is_special"] += 1
 
-        # Classify the 80/10/10 outcome from (input vs original).
+        # Classify the outcome from (input vs original).
         inp = input_ids[i]
         if inp == data.MASK:
             stats["mask80"] += 1
         elif inp == ids[i]:
             # input unchanged. Because the original token is itself a std AA in our
-            # synthetic corpus, "unchanged" is the intended ~10% leave-alone slice.
+            # synthetic corpus, "unchanged" is the intended ~10% leave-alone slice (bert only).
             stats["same10"] += 1
             if inp in data.STD_AA_IDS:
                 stats["same10_std"] += 1
         elif inp in data.STD_AA_IDS:
-            # replaced with a DIFFERENT standard amino acid.
+            # replaced with a DIFFERENT standard amino acid (bert only).
             stats["rand10"] += 1
         else:
             # Neither <mask>, original, nor a std AA -> illegal corruption at a target.
@@ -125,12 +130,21 @@ def test_packed_reuses_data_mask_tokens():
     assert data_packed.STD_AA_IDS == data.STD_AA_IDS
 
 
+def test_mask_tokens_rejects_unknown_strategy():
+    """An unknown strategy must fail loudly, not silently fall back to a default."""
+    rng = random.Random(0)
+    ids = data.encode("LAGVSERTIDPKQNFYMHWC" * 2)
+    with pytest.raises(ValueError):
+        data.mask_tokens(ids, mask_rate=0.15, rng=rng, strategy="banana")
+
+
 # --------------------------------------------------------------------------- #
-# Core statistical contract, sampled directly from data.mask_tokens.
+# Core statistical contract, sampled directly from data.mask_tokens, per strategy.
 # Large sample -> tight, flake-free bands under a fixed seed.
 # --------------------------------------------------------------------------- #
-def test_mask_tokens_rate_and_split_and_labels():
-    """~15% selected; 80/10/10 split; labels==orig at targets, -100 elsewhere; no leak."""
+@pytest.mark.parametrize("strategy", ["mask", "bert"])
+def test_mask_tokens_rate_and_split_and_labels(strategy):
+    """~15% selected; correct per-strategy split; labels==orig at targets, -100 elsewhere; no leak."""
     rng = random.Random(1234)
     # Build many medium-length all-standard-AA sequences and mask each once.
     n_seqs = 4000
@@ -139,14 +153,14 @@ def test_mask_tokens_rate_and_split_and_labels():
     for _ in range(n_seqs):
         seq = "".join(rng.choice(_STD_AA_LETTERS) for _ in range(seq_len))
         ids = data.encode(seq)
-        input_ids, labels = data.mask_tokens(ids, mask_rate=0.15, rng=rng)
+        input_ids, labels = data.mask_tokens(ids, mask_rate=0.15, rng=rng, strategy=strategy)
         _accumulate(input_ids, labels, ids, stats)
 
     n_residue = stats["n_residue"]
     n_target = stats["n_target"]
     assert n_residue == n_seqs * seq_len  # sanity: every residue counted once
 
-    # --- (1) hard invariants: zero tolerance ---
+    # --- (1) hard invariants: zero tolerance (both strategies) ---
     assert stats["nontarget_modified"] == 0, "a non-target (label==-100) position was modified (leak)"
     assert stats["target_on_special_pos"] == 0, "an MLM target landed on <cls>/<eos>"
     assert stats["label_ne_orig"] == 0, "a target label != original token"
@@ -154,36 +168,40 @@ def test_mask_tokens_rate_and_split_and_labels():
     assert stats["target_illegal_input"] == 0, (
         "a target input was neither <mask>, original, nor a std AA (illegal corruption)")
     assert stats["target_input_special"] == 0, "a non-mask special token leaked into a target input"
-    # The 80/10/10 buckets must exactly partition the targets.
+    # The buckets must exactly partition the targets.
     assert stats["mask80"] + stats["same10"] + stats["rand10"] == n_target
     # Every 'unchanged' slot is a std AA (our corpus is all std AAs).
     assert stats["same10_std"] == stats["same10"]
 
-    # --- (2) masked fraction ~= 15% over the whole sample ---
+    # --- (2) masked fraction ~= 15% over the whole sample (both strategies) ---
     frac = n_target / n_residue
     # ~3.6M maskable positions; binomial sd ~= sqrt(.15*.85/N) ~= 1.9e-4. 0.01 is ~50 sd.
     assert abs(frac - 0.15) < 0.01, f"masked fraction {frac:.4f} not ~= 0.15"
 
-    # --- (3) 80/10/10 split (conditioned on being a target) ~= 0.8/0.1/0.1 ---
-    # NOTE on the two 10% buckets: `_accumulate` classifies by INPUT vs original, so a
-    # 'random' draw that happens to pick the SAME std AA as the original (~1/20 of the
-    # 10% random bucket) is counted in same10, not rand10. So the *observed* same10 is
-    # ~0.10 + 0.10/20 = 0.105 and rand10 ~0.095. The 0.02 band absorbs this known bias;
-    # the pure 80/20 mask-vs-rest split (and the rate) are unaffected.
+    # --- (3) per-strategy split (conditioned on being a target) ---
     p_mask = stats["mask80"] / n_target
     p_same = stats["same10"] / n_target
     p_rand = stats["rand10"] / n_target
-    assert abs(p_mask - 0.80) < 0.02, f"<mask> share {p_mask:.3f} not ~= 0.80"
-    assert abs(p_same - 0.105) < 0.02, f"unchanged share {p_same:.3f} not ~= 0.10"
-    assert abs(p_rand - 0.095) < 0.02, f"random-AA share {p_rand:.3f} not ~= 0.10"
+    if strategy == "mask":
+        # Pure-[MASK]: EVERY target input is <mask>; the answer is never visible.
+        assert stats["mask80"] == n_target, "pure-mask: not all targets became <mask>"
+        assert p_same == 0.0 and p_rand == 0.0, "pure-mask must not corrupt or leave-unchanged"
+    else:
+        # bert 80/10/10. NOTE on the two 10% buckets: `_accumulate` classifies by INPUT vs
+        # original, so a 'random' draw that happens to pick the SAME std AA as the original
+        # (~1/20 of the 10% random bucket) is counted in same10, not rand10. So observed
+        # same10 ~= 0.10 + 0.10/20 = 0.105 and rand10 ~= 0.095; the 0.02 band absorbs this.
+        assert abs(p_mask - 0.80) < 0.02, f"<mask> share {p_mask:.3f} not ~= 0.80"
+        assert abs(p_same - 0.105) < 0.02, f"unchanged share {p_same:.3f} not ~= 0.10"
+        assert abs(p_rand - 0.095) < 0.02, f"random-AA share {p_rand:.3f} not ~= 0.10"
 
 
 # --------------------------------------------------------------------------- #
-# Random-replacement ids are ALWAYS standard AAs in [4, 24), and over a big
-# sample they cover (nearly) the whole std-AA range — never a special token.
+# bert random-replacement ids are ALWAYS standard AAs in [4, 24), and over a big
+# sample cover (nearly) the whole std-AA range — never a special token.
 # --------------------------------------------------------------------------- #
 def test_random_replacement_only_standard_aas():
-    """The 10% 'random' bucket draws strictly from std AAs [4,24); never a special id."""
+    """The bert 10% 'random' bucket draws strictly from std AAs [4,24); never a special id."""
     rng = random.Random(7)
     replaced_ids = Counter()
     n_seqs = 6000
@@ -191,7 +209,7 @@ def test_random_replacement_only_standard_aas():
     for _ in range(n_seqs):
         seq = "".join(rng.choice(_STD_AA_LETTERS) for _ in range(seq_len))
         ids = data.encode(seq)
-        input_ids, labels = data.mask_tokens(ids, mask_rate=0.15, rng=rng)
+        input_ids, labels = data.mask_tokens(ids, mask_rate=0.15, rng=rng, strategy="bert")
         for i in _residue_positions(ids):
             if labels[i] != -100 and input_ids[i] != data.MASK and input_ids[i] != ids[i]:
                 # a genuine random replacement (input differs from both <mask> and original)
@@ -206,10 +224,11 @@ def test_random_replacement_only_standard_aas():
 
 
 # --------------------------------------------------------------------------- #
-# Special tokens (<cls>/<pad>/<eos>/<mask>) are NEVER chosen as a target and
-# never labeled — verified directly on the encoded special positions.
+# Special tokens (<cls>/<pad>/<eos>/<mask>) are NEVER chosen as a target and never
+# labeled — verified directly on the encoded special positions, for both strategies.
 # --------------------------------------------------------------------------- #
-def test_special_tokens_never_masked_or_labeled():
+@pytest.mark.parametrize("strategy", ["mask", "bert"])
+def test_special_tokens_never_masked_or_labeled(strategy):
     """<cls> (first) and <eos> (last) are never targets; no special id is ever a label."""
     rng = random.Random(99)
     n_seqs = 3000
@@ -220,7 +239,7 @@ def test_special_tokens_never_masked_or_labeled():
         seq = "".join(rng.choice(_STD_AA_LETTERS) for _ in range(seq_len))
         ids = data.encode(seq)
         assert ids[0] == data.CLS and ids[-1] == data.EOS
-        input_ids, labels = data.mask_tokens(ids, mask_rate=0.15, rng=rng)
+        input_ids, labels = data.mask_tokens(ids, mask_rate=0.15, rng=rng, strategy=strategy)
         if labels[0] != -100:
             cls_targeted += 1
         if labels[-1] != -100:
@@ -237,40 +256,43 @@ def test_special_tokens_never_masked_or_labeled():
 
 
 # --------------------------------------------------------------------------- #
-# No trivial leak: a masked position's input is <mask>, a random std AA, or the
-# original token — and the 'silently the answer' case is bounded to ~10%.
+# No trivial leak. ``mask``: the answer is NEVER visible at a target (the strongest
+# form). ``bert``: visible only on the intended ~10% unchanged slice, bounded away
+# from the "never perturb" bug signature (~100%).
 # --------------------------------------------------------------------------- #
-def test_no_trivial_leak_unchanged_is_bounded():
-    """At targets the input is never the answer EXCEPT the intended ~10% unchanged slice.
-
-    With an all-std-AA corpus, an 'unchanged' input is indistinguishable per-token from a
-    real residue, so the only protection against a silent leak (label set but input never
-    perturbed) is the *rate*: it must stay near 10%, not blow up toward 100%.
-    """
+@pytest.mark.parametrize("strategy", ["mask", "bert"])
+def test_no_trivial_leak(strategy):
+    """Non-targets are untouched; the answer-visible share at targets matches the strategy."""
     rng = random.Random(2024)
     stats = _fresh_stats()
     for _ in range(4000):
         seq_len = rng.randint(30, 80)
         seq = "".join(rng.choice(_STD_AA_LETTERS) for _ in range(seq_len))
         ids = data.encode(seq)
-        input_ids, labels = data.mask_tokens(ids, mask_rate=0.15, rng=rng)
+        input_ids, labels = data.mask_tokens(ids, mask_rate=0.15, rng=rng, strategy=strategy)
         _accumulate(input_ids, labels, ids, stats)
 
     n_target = stats["n_target"]
     assert n_target > 10_000  # plenty of targets for a tight band
     # Hard: no non-target was ever perturbed (the other half of "no leak").
     assert stats["nontarget_modified"] == 0
-    # The 'input == original' (answer-visible) share among targets is the 10% bucket and
-    # must be near 0.10, NOT near 1.0 (which is exactly what a "never perturb" bug looks like).
     p_same = stats["same10"] / n_target
-    assert 0.07 < p_same < 0.13, f"unchanged share {p_same:.3f} outside expected ~0.10 band"
-    # Conversely the perturbed share (mask + random) must dominate (~90%).
-    p_pert = (stats["mask80"] + stats["rand10"]) / n_target
-    assert p_pert > 0.85, f"perturbed share {p_pert:.3f} too low (possible silent-leak bug)"
+    if strategy == "mask":
+        # Pure-[MASK]: the original is NEVER left visible at a target. Strongest no-leak guarantee.
+        assert p_same == 0.0, "pure-mask left the answer visible at a target"
+        assert stats["mask80"] == n_target, "pure-mask: not every target was masked"
+    else:
+        # The 'input == original' (answer-visible) share among targets is the 10% bucket and
+        # must be near 0.10, NOT near 1.0 (which is exactly what a "never perturb" bug looks like).
+        assert 0.07 < p_same < 0.13, f"unchanged share {p_same:.3f} outside expected ~0.10 band"
+        # Conversely the perturbed share (mask + random) must dominate (~90%).
+        p_pert = (stats["mask80"] + stats["rand10"]) / n_target
+        assert p_pert > 0.85, f"perturbed share {p_pert:.3f} too low (possible silent-leak bug)"
 
 
 # --------------------------------------------------------------------------- #
 # Mask rate scales with the configured rate (rules out a hardcoded 0.15).
+# Strategy-agnostic (selection is independent of the corruption scheme).
 # --------------------------------------------------------------------------- #
 @pytest.mark.parametrize("rate", [0.05, 0.15, 0.30])
 def test_mask_rate_tracks_config(rate):
@@ -292,26 +314,26 @@ def test_mask_rate_tracks_config(rate):
 
 # --------------------------------------------------------------------------- #
 # End-to-end through the STREAMING loader (data.UniRefMLM): same contract on
-# real batches (dense tensors + attention mask + -100 on padding).
+# real batches (dense tensors + attention mask + -100 on padding), per strategy.
 # --------------------------------------------------------------------------- #
-def test_streaming_loader_masking_contract(tiny_fasta):
+@pytest.mark.parametrize("strategy", ["mask", "bert"])
+def test_streaming_loader_masking_contract(tiny_fasta, strategy):
     """Stream many batches from data.make_loader; assert the masking contract on tensors."""
     import torch
 
-    cfg = data.MLMConfig(fasta_path=tiny_fasta, max_len=128, mask_rate=0.15, seed=3)
+    cfg = data.MLMConfig(fasta_path=tiny_fasta, max_len=128, mask_rate=0.15, seed=3,
+                         mask_strategy=strategy)
     # num_workers=0 -> single-process, deterministic, no CUDA, no fork overhead.
     loader = data.make_loader(cfg, batch_size=4, num_workers=0)
 
     n_residue = n_target = 0
-    mask80 = nonmask = 0  # nonmask = the combined 20% (random-AA + unchanged) bucket
+    mask80 = nonmask = 0  # nonmask = the combined non-<mask> bucket (bert: random-AA + unchanged)
     seen_batches = 0
     # The streaming loader is deterministic per epoch (fixed seed, single process), so
     # replaying it builds a stable sample. We assert only the IDENTIFIABLE split: the
-    # <mask> share (~80%) vs the rest (~20%). The random-AA-vs-unchanged sub-split is
-    # NOT separable from input tensors on an all-std-AA corpus, because a random AA that
-    # collides with the original (~1/20) is indistinguishable from an 'unchanged' slot;
-    # the per-token invariants below are the real bug-catchers and the pure-function test
-    # (which sees the RNG branches) already pins the full 80/10/10.
+    # <mask> share vs the rest. The bert random-AA-vs-unchanged sub-split is NOT separable
+    # from input tensors on an all-std-AA corpus; the per-token invariants below are the
+    # real bug-catchers and the pure-function test already pins the full split.
     for _epoch in range(60):
         for batch in loader:
             seen_batches += 1
@@ -339,9 +361,9 @@ def test_streaming_loader_masking_contract(tiny_fasta):
             n_residue += int(attn.sum()) - 2 * input_ids.shape[0]
             n_target += int(target.sum())
 
-            # Target inputs: <mask> (80%) or a std AA (the combined 20% = random+unchanged).
-            # Every non-mask target input MUST be a standard AA in [4,24) (the load-bearing
-            # invariant: no special token / out-of-range id ever leaks into a target input).
+            # Target inputs: <mask>, or (bert) a std AA. Every non-mask target input MUST be a
+            # standard AA in [4,24) (the load-bearing invariant: no special token / out-of-range
+            # id ever leaks into a target input).
             tgt_idx = target.nonzero(as_tuple=False)
             for r, c in tgt_idx.tolist():
                 inp = int(input_ids[r, c])
@@ -358,25 +380,30 @@ def test_streaming_loader_masking_contract(tiny_fasta):
     frac = n_target / n_residue
     assert abs(frac - 0.15) < 0.03, f"streaming masked fraction {frac:.4f} not ~= 0.15"
     p_mask = mask80 / n_target
-    assert abs(p_mask - 0.80) < 0.05, f"streaming <mask> share {p_mask:.3f} not ~= 0.80"
-    assert abs(nonmask / n_target - 0.20) < 0.05, "streaming non-mask (rand+unchanged) share off"
+    if strategy == "mask":
+        assert nonmask == 0, "pure-mask streaming: a non-<mask> token appeared at a target"
+        assert p_mask == 1.0, f"pure-mask streaming <mask> share {p_mask:.3f} != 1.0"
+    else:
+        assert abs(p_mask - 0.80) < 0.05, f"streaming <mask> share {p_mask:.3f} not ~= 0.80"
+        assert abs(nonmask / n_target - 0.20) < 0.05, "streaming non-mask (rand+unchanged) share off"
 
 
 # --------------------------------------------------------------------------- #
 # End-to-end through the PACKED loader (data_packed.PackedMLM): same contract on
-# packed blocks. Masking is per-segment, so <cls>/<eos> of EACH packed sequence
-# (not just block ends) must be protected.
+# packed blocks, per strategy. Masking is per-segment, so <cls>/<eos> of EACH packed
+# sequence (not just block ends) must be protected.
 # --------------------------------------------------------------------------- #
-def test_packed_loader_masking_contract(tiny_packed_corpus):
+@pytest.mark.parametrize("strategy", ["mask", "bert"])
+def test_packed_loader_masking_contract(tiny_packed_corpus, strategy):
     """Sample packed blocks; assert the masking contract incl. per-segment specials."""
     import torch
 
     loader = data_packed.make_packed_loader(
         tiny_packed_corpus, batch_size=4, max_len=128, mask_rate=0.15,
-        seed=5, steps=4000, num_workers=0)
+        seed=5, steps=4000, num_workers=0, mask_strategy=strategy)
 
     n_residue = n_target = 0
-    mask80 = nonmask = 0  # nonmask = combined 20% (random-AA + unchanged); see streaming test
+    mask80 = nonmask = 0  # nonmask = combined non-<mask> bucket; see streaming test
     seen = 0
     for batch in loader:
         seen += 1
@@ -427,8 +454,8 @@ def test_packed_loader_masking_contract(tiny_packed_corpus):
             if inp == data.MASK:
                 mask80 += 1
             else:
-                # combined random-AA + unchanged bucket; every non-mask target input
-                # MUST be a std AA in [4,24) (no special/out-of-range leak).
+                # non-<mask> target input (bert): every one MUST be a std AA in [4,24)
+                # (no special/out-of-range leak).
                 assert data.AA_MIN <= inp < data.AA_MAX, (
                     "non-mask packed target input is not a std AA (leak/illegal corruption)")
                 nonmask += 1
@@ -437,8 +464,12 @@ def test_packed_loader_masking_contract(tiny_packed_corpus):
     frac = n_target / n_residue
     assert abs(frac - 0.15) < 0.02, f"packed masked fraction {frac:.4f} not ~= 0.15"
     p_mask = mask80 / n_target
-    assert abs(p_mask - 0.80) < 0.04, f"packed <mask> share {p_mask:.3f} not ~= 0.80"
-    assert abs(nonmask / n_target - 0.20) < 0.04, "packed non-mask (rand+unchanged) share off"
+    if strategy == "mask":
+        assert nonmask == 0, "pure-mask packed: a non-<mask> token appeared at a target"
+        assert p_mask == 1.0, f"pure-mask packed <mask> share {p_mask:.3f} != 1.0"
+    else:
+        assert abs(p_mask - 0.80) < 0.04, f"packed <mask> share {p_mask:.3f} not ~= 0.80"
+        assert abs(nonmask / n_target - 0.20) < 0.04, "packed non-mask (rand+unchanged) share off"
 
 
 # Pull the 20-standard-AA alphabet from conftest's generator domain. Defined at module

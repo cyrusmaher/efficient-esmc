@@ -54,20 +54,33 @@ def iter_uniref(path: str):
             yield uid, taxid, b"".join(chunks).decode("ascii")
 
 
-def mask_tokens(ids: list[int], mask_rate: float, rng: random.Random):
-    """BERT 80/10/10 masking over residue positions only (never <cls>/<eos>).
-    Returns (input_ids, labels) with labels = -100 except at masked positions."""
+def mask_tokens(ids: list[int], mask_rate: float, rng: random.Random, strategy: str = "mask"):
+    """MLM masking over residue positions only (never <cls>/<eos>).
+
+    strategy="mask" (DEFAULT, = ESMC): every selected position -> <mask> (pure-[MASK], no
+        corruption). Each scored position is a genuine prediction — matches ESMC's A.1.3.
+    strategy="bert" (= ESM-1b/ESM-2/BERT): of the selected, 80% -> <mask>, 10% -> a random std
+        AA, 10% left unchanged. (The 10%-unchanged are scored but trivially copy-able freebies,
+        and the 10%-random show a misleading input; both shift the loss vs pure-mask.)
+
+    Returns (input_ids, labels), labels = -100 except at SELECTED positions (target = original
+    token in every branch — corrupted/unchanged positions ARE included in the loss)."""
+    if strategy not in ("mask", "bert"):
+        raise ValueError(f"unknown mask strategy '{strategy}' (expected 'mask' or 'bert')")
     input_ids = ids[:]
     labels = [-100] * len(ids)
     for i in range(1, len(ids) - 1):                 # skip <cls> (0) and <eos> (last)
         if rng.random() < mask_rate:
             labels[i] = ids[i]
-            r = rng.random()
-            if r < 0.8:
+            if strategy == "bert":
+                r = rng.random()
+                if r < 0.8:
+                    input_ids[i] = MASK
+                elif r < 0.9:
+                    input_ids[i] = rng.choice(STD_AA_IDS)
+                # else 0.9..1.0: leave unchanged
+            else:                                    # "mask": pure [MASK]
                 input_ids[i] = MASK
-            elif r < 0.9:
-                input_ids[i] = rng.choice(STD_AA_IDS)
-            # else 0.9..1.0: leave unchanged
 
     # --- runtime guardrails (cheap; iterate only over the few masked positions) ---
     # A position is a "target" iff its label != -100. Guard the MLM contract so a
@@ -96,6 +109,7 @@ class MLMConfig:
     fasta_path: str
     max_len: int = 512          # context length (residues + 2 special tokens)
     mask_rate: float = 0.15
+    mask_strategy: str = "mask"  # "mask" (pure-[MASK], = ESMC) | "bert" (80/10/10, = ESM-1b/2)
     min_len: int = 20
     seed: int = 0
 
@@ -117,7 +131,8 @@ class UniRefMLM(IterableDataset):
                 continue
             seq = seq[: self.cfg.max_len - 2]                 # leave room for <cls>/<eos>
             ids = encode(seq)
-            input_ids, labels = mask_tokens(ids, self.cfg.mask_rate, rng)
+            input_ids, labels = mask_tokens(ids, self.cfg.mask_rate, rng,
+                                             strategy=self.cfg.mask_strategy)
             yield {"input_ids": input_ids, "labels": labels, "taxid": taxid}
 
 

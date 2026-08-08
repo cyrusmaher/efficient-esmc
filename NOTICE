@@ -1,0 +1,20 @@
+efficient-esmc research code
+
+This repository contains original research code released under the MIT License.
+
+Third-party components and artifacts:
+
+* ESMC architecture, upstream ESMC checkpoints, and the Biohub esm package are
+  third-party works. See https://github.com/Biohub/esm and the corresponding
+  model card at https://huggingface.co/biohub/esmc-6b-2024-12.
+* The Gemma integration is an optional experiment. Gemma-derived weights are
+  not included in this repository and remain subject to Google's applicable
+  Gemma license/terms: https://ai.google.dev/gemma/apache_2.
+* ProteinGym is an external benchmark. Its code is MIT-licensed, but its data
+  and individual assays remain governed by their own source terms. See
+  https://github.com/OATML-Markslab/ProteinGym.
+* UniRef and other protein corpora are not redistributed here. Users must
+  obtain them from their respective providers and comply with their terms.
+
+The MIT license for this repository does not relicense any third-party model,
+dataset, checkpoint, or dependency.

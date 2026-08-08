@@ -40,7 +40,10 @@ from data import VOCAB, TOK2ID, encode, CLS, EOS, MASK, AA_MIN, AA_MAX  # noqa: 
 # but be safe for huge multi-line records).
 csv.field_size_limit(1 << 22)
 
-DATA_DIR = "/home/cyrus/data/protein/eval/ProteinGym"
+DATA_DIR = os.environ.get(
+    "PROTEIN_LM_PROTEINGYM_DIR",
+    "/home/cyrus/data/protein/eval/ProteinGym",
+)
 ForwardFn = Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
 
@@ -464,7 +467,8 @@ def main():
     ap.add_argument("--arm", choices=["gemma", "gemma-letter", "esmc"], default="gemma",
                     help="model family of --checkpoint. 'gemma' (env ml), 'gemma-letter' (arm 4, "
                          "env ml) or 'esmc' (env protein-esm). State_dict keys differ, so explicit.")
-    ap.add_argument("--size", choices=["matched-small", "matched-e2b"], default="matched-small",
+    ap.add_argument("--size", choices=["matched-small", "matched-e2b", "esmc-150m"],
+                    default="matched-small",
                     help="ESMC + gemma-letter arms: config tier used to instantiate the model "
                          "before loading the checkpoint.")
     ap.add_argument("--checkpoint", type=str, default=None,

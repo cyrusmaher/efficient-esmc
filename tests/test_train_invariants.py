@@ -141,6 +141,152 @@ def _read_meta(logger) -> dict:
         return json.load(fh)
 
 
+def test_run_logger_updates_config_fields(runs_dir):
+    """Late-known stream fields (loader_seed after resume, first-batch hash after first
+    DataLoader emission) must land in meta.json without changing the metrics schema."""
+    meta = {
+        "run_id": "test-meta-update",
+        "arm": "test",
+        "model": "test",
+        "n_params": 1,
+        "config": {"seed": 0},
+        "data": "tiny-test-corpus",
+        "status": "running",
+        "start_unix": 1,
+    }
+    logger = train.RunLogger("test-meta-update", meta)
+    logger.update_config(loader="packed", num_workers=6, loader_seed=0,
+                         first_batch_sha256="abcdef1234567890")
+
+    written = _read_meta(logger)
+    assert written["config"]["loader"] == "packed"
+    assert written["config"]["num_workers"] == 6
+    assert written["config"]["loader_seed"] == 0
+    assert written["config"]["first_batch_sha256"] == "abcdef1234567890"
+
+
+def test_run_logger_preserves_queued_config_fields(runs_dir):
+    run_dir = os.path.join(runs_dir, "test-queued-merge")
+    os.makedirs(run_dir, exist_ok=True)
+    with open(os.path.join(run_dir, "meta.json"), "w") as fh:
+        json.dump({
+            "run_id": "test-queued-merge",
+            "status": "queued",
+            "config": {
+                "base_run_id": "debug-base",
+                "isolation_axis": "mask_strategy_and_rate",
+                "stale_field": "preserved",
+                "precision": "queued-placeholder",
+            },
+        }, fh)
+
+    logger = train.RunLogger(
+        "test-queued-merge",
+        {
+            "run_id": "test-queued-merge",
+            "arm": "test",
+            "model": "test",
+            "n_params": 1,
+            "config": {"precision": "bf16"},
+            "data": "tiny-test-corpus",
+            "status": "running",
+            "start_unix": 1,
+        },
+    )
+
+    written = _read_meta(logger)
+    assert written["status"] == "running"
+    assert written["config"]["base_run_id"] == "debug-base"
+    assert written["config"]["isolation_axis"] == "mask_strategy_and_rate"
+    assert written["config"]["stale_field"] == "preserved"
+    assert written["config"]["precision"] == "bf16"
+
+
+def test_batch_stream_signature_hashes_batch_contents():
+    """Same config but different emitted batch -> different provenance hash; token
+    counts remain visible for quick dashboard checks."""
+    batch = {
+        "input_ids": torch.tensor([[1, 2, 3], [4, 5, 0]], dtype=torch.long),
+        "labels": torch.tensor([[-100, 2, -100], [4, -100, -100]], dtype=torch.long),
+        "key_padding_mask": torch.tensor([[True, True, True], [True, True, False]]),
+    }
+    sig = train._batch_stream_signature(batch)
+    changed = {k: v.clone() for k, v in batch.items()}
+    changed["input_ids"][0, 1] = 9
+    sig_changed = train._batch_stream_signature(changed)
+
+    assert len(sig["first_batch_sha256"]) == 16
+    assert sig["first_batch_sha256"] != sig_changed["first_batch_sha256"]
+    assert sig["first_batch_real_tokens"] == 5
+    assert sig["first_batch_masked_tokens"] == 2
+    assert sig["first_batch_keys"] == ["input_ids", "key_padding_mask", "labels"]
+
+
+def test_expected_first_batch_guard_marks_mismatch_failed(runs_dir):
+    meta = {
+        "run_id": "test-first-batch-guard",
+        "arm": "test",
+        "model": "test",
+        "n_params": 1,
+        "config": {},
+        "data": "tiny-test-corpus",
+        "status": "running",
+        "start_unix": 1,
+    }
+    logger = train.RunLogger("test-first-batch-guard", meta)
+
+    with pytest.raises(SystemExit, match="first batch hash mismatch"):
+        train._enforce_expected_first_batch(
+            logger,
+            "expected00000000",
+            {"first_batch_sha256": "observed00000000"},
+        )
+
+    written = _read_meta(logger)
+    assert written["status"] == "failed"
+    assert written["config"]["first_batch_matches_expected"] is False
+
+
+def test_expected_first_batch_guard_marks_match(runs_dir):
+    meta = {
+        "run_id": "test-first-batch-match",
+        "arm": "test",
+        "model": "test",
+        "n_params": 1,
+        "config": {},
+        "data": "tiny-test-corpus",
+        "status": "running",
+        "start_unix": 1,
+    }
+    logger = train.RunLogger("test-first-batch-match", meta)
+
+    train._enforce_expected_first_batch(
+        logger,
+        "expected00000000",
+        {"first_batch_sha256": "expected00000000"},
+    )
+
+    written = _read_meta(logger)
+    assert written["status"] == "running"
+    assert written["config"]["first_batch_matches_expected"] is True
+
+
+def test_precision_policy_records_constant_step_schedule_and_fp8_scope():
+    cfg = type("Cfg", (), {"precision": "fp8-te"})()
+    fp8_meta = {"modules": 96, "params": 151_388_160}
+
+    policy = train._precision_policy(cfg, torch.bfloat16, fp8_meta)
+
+    assert policy["changes_by_step"] is False
+    assert policy["optimizer_step_schedule"] == [
+        {"start_step": 0, "precision": "fp8-te", "autocast_dtype": "bfloat16"}
+    ]
+    assert policy["forward_autocast_dtype"] == "bfloat16"
+    assert policy["fp8_enabled"] is True
+    assert "eligible nn.Linear" in policy["fp8_scope"]
+    assert policy["fp8_modules"] == fp8_meta
+
+
 # --------------------------------------------------------------------------- #
 # Fixtures: redirect RUNS_DIR to tmp so the real runs/ is never touched, and a
 # tiny CPU streaming/packed loader over the synthetic conftest corpus.

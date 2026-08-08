@@ -103,6 +103,7 @@ class PackedConfig:
     prefix: str
     max_len: int = 512        # block length (residues + special tokens, packed)
     mask_rate: float = 0.15
+    mask_strategy: str = "mask"  # "mask" (pure-[MASK], = ESMC) | "bert" (80/10/10, = ESM-1b/2)
     seed: int = 0
     steps: int | None = None  # blocks to emit per epoch; None -> n_seqs (one "pass")
 
@@ -147,7 +148,8 @@ class PackedMLM(IterableDataset):
             while j < n and seg[j] == seg[i]:
                 j += 1
             sub = packed[i:j]                       # <cls> residues <eos>
-            m_in, m_lab = mask_tokens(sub, self.cfg.mask_rate, py_rng)
+            m_in, m_lab = mask_tokens(sub, self.cfg.mask_rate, py_rng,
+                                      strategy=self.cfg.mask_strategy)
             input_ids[i:j] = m_in
             labels[i:j] = m_lab
             seq_id[i:j] = seg[i:j]
@@ -274,10 +276,11 @@ def collate(batch):
 
 def make_packed_loader(prefix: str, batch_size: int, max_len: int = 512,
                        mask_rate: float = 0.15, seed: int = 0,
-                       steps: int | None = None, num_workers: int = 0) -> DataLoader:
+                       steps: int | None = None, num_workers: int = 0,
+                       mask_strategy: str = "mask") -> DataLoader:
     """Build the packed/shuffled MLM DataLoader over <prefix>.bin/.idx."""
     cfg = PackedConfig(prefix=prefix, max_len=max_len, mask_rate=mask_rate,
-                       seed=seed, steps=steps)
+                       mask_strategy=mask_strategy, seed=seed, steps=steps)
     return DataLoader(
         PackedMLM(cfg), batch_size=batch_size, num_workers=num_workers,
         collate_fn=collate, pin_memory=True,

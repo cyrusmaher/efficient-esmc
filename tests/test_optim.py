@@ -13,6 +13,7 @@ import types
 
 import pytest
 import torch
+from torch import nn
 
 
 def _cfg(**kw):
@@ -25,6 +26,17 @@ def _cfg(**kw):
 def _small_gemma():
     import models_gemma as mg
     return mg.GemmaProteinMLM.from_scratch(mg.small_test_config(), attn_impl="eager")
+
+
+class _TinyEsmcLike(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.embed = nn.Embedding(8, 4)
+        self.body = nn.Sequential(nn.Linear(4, 4), nn.LayerNorm(4))
+        self.sequence_head = nn.Linear(4, 8)
+
+    def forward(self, x):
+        return self.sequence_head(self.body(self.embed(x)))
 
 
 def test_muon_split_excludes_embeddings_and_head(gemma4_available):
@@ -129,3 +141,19 @@ def test_build_optimizers_adamw_single(gemma4_available):
     # the single AdamW covers ALL params
     n_in_opt = sum(len(g["params"]) for g in optimizers[0].param_groups)
     assert n_in_opt == sum(1 for p in model.parameters() if p.requires_grad)
+
+
+def test_adamw_can_exclude_embeddings_from_weight_decay():
+    import optim
+    model = _TinyEsmcLike()
+    opts, _ = optim.build_optimizers(
+        model,
+        _cfg(optimizer="adamw", no_weight_decay_embeddings=True),
+    )
+    assert len(opts) == 1
+    groups = opts[0].param_groups
+    embed_id = id(model.embed.weight)
+    no_decay_groups = [g for g in groups if g["weight_decay"] == 0.0]
+    assert any(embed_id in {id(p) for p in g["params"]} for g in no_decay_groups)
+    decay_groups = [g for g in groups if g["weight_decay"] == pytest.approx(0.1)]
+    assert all(embed_id not in {id(p) for p in g["params"]} for g in decay_groups)
