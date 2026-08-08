@@ -25,6 +25,7 @@ Arms (design locked 2026-06-12; base = Gemma 4, anchored at E2B ~2B):
                                 Gemma-scratch param-matched to it (+0.55%).
   - "matched-e2b"             : the real scale. ESMC d1728/h27/L54 = 1.94B; Gemma uses the real
                                 E2B text config (1.877B body); Arm 3 = from_pretrained("google/gemma-4-E2B").
+  - "esmc-150m"               : ESMC-only 150M-class probe. ESMC d704/h11/L24 = 151.5M body.
 
 Non-embedding BODY = total params minus (token embedding `body.embed_tokens`, per-layer/PLE
 embedding `body.embed_tokens_per_layer`, and the MLM head `mlm_head` / ESMC `sequence_head`).
@@ -82,9 +83,12 @@ class ESMCSize:
 #   "matched-small" = the muP-proxy d512/h8/L16 = 54.872M non-emb (fast harness check).
 #   "matched-e2b"   = d1728/h27/L54 = 1.94B on the ESMC scaling curve (head_dim 64,
 #                     d_model/n_layers = 32), matching Gemma4-E2B's ~1.877B body. Real scale.
+#   "esmc-150m"     = 150M-class ESMC probe for single-GPU throughput/LR sweeps. It preserves
+#                     ESMC's 64-d heads and uses 24 layers to land near 150M params.
 ESMC_CONFIGS = {
     "matched-small": ESMCSize(d_model=512, n_heads=8, n_layers=16),
     "matched-e2b": ESMCSize(d_model=1728, n_heads=27, n_layers=54),
+    "esmc-150m": ESMCSize(d_model=704, n_heads=11, n_layers=24),
 }
 
 
@@ -158,7 +162,8 @@ def _meta_for(arm: str, size: str, model: nn.Module, extra: dict | None = None) 
 # ----------------------------------------------------------------------------------------
 # Factory
 # ----------------------------------------------------------------------------------------
-SIZES = ("matched-small", "matched-e2b")
+SIZES = ("matched-small", "matched-e2b", "esmc-150m")
+GEMMA_SIZES = ("matched-small", "matched-e2b")
 
 
 def build_model(arm: str, size: str = "matched-small", device: str = "cuda",
@@ -261,23 +266,26 @@ def _gemma_config(size: str):
             hidden_size_per_layer_input=256,
             sliding_window=512,
         )
-    # "matched-e2b": the real released Gemma4-E2B text config (35L/1536/inter6144/8h/1KV/
-    # head_dim256), protein-vocab + bidirectional. ~1.877B body, matching ESMC-arch's 1.94B.
-    # The three E2B quirks below (num_kv_shared_layers/use_double_wide_mlp/layer_types) are
-    # REQUIRED so Arm-2 (this from_scratch config) matches Arm-3 (real E2B from_pretrained).
-    return gemma4_e4b_text_config(
-        hidden_size=1536,
-        intermediate_size=6144,
-        num_hidden_layers=_E2B_NUM_LAYERS,
-        num_attention_heads=8,
-        num_key_value_heads=1,
-        head_dim=256,
-        hidden_size_per_layer_input=256,
-        num_kv_shared_layers=20,
-        use_double_wide_mlp=True,
-        layer_types=_E2B_LAYER_TYPES,
-        sliding_window=512,
-    )
+    if size == "matched-e2b":
+        # The real released Gemma4-E2B text config (35L/1536/inter6144/8h/1KV/
+        # head_dim256), protein-vocab + bidirectional. ~1.877B body, matching ESMC-arch's
+        # 1.94B. The three E2B quirks below (num_kv_shared_layers/use_double_wide_mlp/
+        # layer_types) are REQUIRED so Arm-2 (this from_scratch config) matches Arm-3
+        # (real E2B from_pretrained).
+        return gemma4_e4b_text_config(
+            hidden_size=1536,
+            intermediate_size=6144,
+            num_hidden_layers=_E2B_NUM_LAYERS,
+            num_attention_heads=8,
+            num_key_value_heads=1,
+            head_dim=256,
+            hidden_size_per_layer_input=256,
+            num_kv_shared_layers=20,
+            use_double_wide_mlp=True,
+            layer_types=_E2B_LAYER_TYPES,
+            sliding_window=512,
+        )
+    raise ValueError(f"size '{size}' is ESMC-only; Gemma sizes are {GEMMA_SIZES}")
 
 
 def _build_gemma_scratch(size: str, device: str, attn_impl: str = "eager"):
@@ -331,12 +339,14 @@ def _build_gemma_pretrained(size: str, device: str, attn_impl: str = "eager"):
         model = GemmaProteinMLM.from_scratch(config, attn_impl=attn_impl).to(device)
         model_name = "Gemma4TextModel (pretrained-path, matched-small: random body)"
         cfg = config
-    else:
+    elif size == "matched-e2b":
         # Real scale ("matched-e2b"): load the released E2B text backbone and body-transfer it
         # (re-init protein token embedding + PLE + MLM head). Downloads weights on first call.
         model = GemmaProteinMLM.from_pretrained(HF_E2B_REPO, attn_impl=attn_impl).to(device)
         model_name = f"Gemma4TextModel (pretrained {HF_E2B_REPO})"
         cfg = model.config
+    else:
+        raise ValueError(f"size '{size}' is ESMC-only; Gemma sizes are {GEMMA_SIZES}")
 
     def forward_fn(batch):
         # PACKED loader -> route integer seq_id (Gemma builds a 4D block-diagonal
@@ -377,13 +387,15 @@ def _build_gemma_letterinit(size: str, device: str, attn_impl: str = "eager"):
         model = GemmaProteinMLM.from_scratch(config, attn_impl=attn_impl).to(device)
         model_name = "Gemma4TextModel (letterinit-path, matched-small: random body, no seeding)"
         cfg = config
-    else:
+    elif size == "matched-e2b":
         # Real scale: load E2B body + build the 64-vocab protein I/O, then SEED its rows from
         # the pretrained Gemma letter embeddings (letter_init=True). Downloads on first call.
         model = GemmaProteinMLM.from_pretrained(HF_E2B_REPO, attn_impl=attn_impl,
                                                 letter_init=True).to(device)
         model_name = f"Gemma4TextModel (pretrained {HF_E2B_REPO}, letter-init I/O)"
         cfg = model.config
+    else:
+        raise ValueError(f"size '{size}' is ESMC-only; Gemma sizes are {GEMMA_SIZES}")
 
     def forward_fn(batch):
         if "seq_id" in batch:
@@ -458,12 +470,14 @@ def _build_gemma_letter(size: str, device: str, attn_impl: str = "eager"):
                                             attn_impl=attn_impl).to(device)
         model_name = "Gemma4ForCausalLM (gemma-letter, matched-small: random full-vocab body)"
         cfg = config
-    else:
+    elif size == "matched-e2b":
         # Real scale ("matched-e2b"): load the FULL released Gemma-4-E2B (body + PLE + tied
         # head, ALL kept), flip to bidirectional. NOTHING reinitialized. Downloads on first call.
         model = GemmaLetterMLM.from_pretrained(HF_E2B_REPO, attn_impl=attn_impl).to(device)
         model_name = f"Gemma4ForCausalLM (gemma-letter, pretrained {HF_E2B_REPO}, keep-everything)"
         cfg = model.config
+    else:
+        raise ValueError(f"size '{size}' is ESMC-only; Gemma sizes are {GEMMA_SIZES}")
 
     def forward_fn(batch):
         # Translate protein->Gemma ids happens INSIDE the model. PACKED loader -> route

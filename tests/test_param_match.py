@@ -166,6 +166,16 @@ def test_matched_small_gemma_body_within_5pct_of_54_9M(gemma4_available):
     )
 
 
+def test_gemma_rejects_esmc_150m_size(gemma4_available):
+    """The ESMC-only 150M size must not silently map Gemma arms to matched-e2b."""
+    if not gemma4_available:
+        pytest.skip("Gemma4 not in this env's transformers (Gemma arms run under `ml`)")
+    import models
+
+    with pytest.raises(ValueError, match="ESMC-only"):
+        models.build_model("gemma-scratch", "esmc-150m", device=META)
+
+
 def test_no_cuda_allocated_building_gemma_bodies(gemma4_available):
     """Belt-and-suspenders: building the Gemma bodies here must NOT touch CUDA
     (the 2B job owns the GPU). meta-device builds allocate no real storage at all.
@@ -295,6 +305,24 @@ def test_esmc_matched_e2b_scaling_rule():
     assert head_dim == 64, f"head_dim={head_dim}, expected 64 (ESMC scaling rule)."
     assert sz.d_model / sz.n_layers == 32, (
         f"d_model/n_layers={sz.d_model / sz.n_layers}, expected 32 (ESMC aspect ratio)."
+    )
+
+
+def test_esmc_150m_body_about_151M():
+    """ESMC 150M-class probe should land near the requested parameter budget."""
+    pytest.importorskip("esm")
+    import models
+
+    sz = models.ESMC_CONFIGS["esmc-150m"]
+    assert sz.d_model % sz.n_heads == 0, "d_model must be divisible by n_heads"
+    assert sz.d_model // sz.n_heads == 64, "ESMC 150M probe should keep 64-d heads"
+    net = _build_esmc_on_meta(sz.d_model, sz.n_heads, sz.n_layers)
+    body = _esmc_body_count(net)
+    expected = 151.49e6
+    rel = abs(body - expected) / expected
+    assert rel < 0.005, (
+        f"ESMC 150M body {body:,} ({body/1e6:.3f}M) not ~151.49M "
+        f"(rel diff {rel:.3%})."
     )
 
 

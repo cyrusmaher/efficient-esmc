@@ -1,0 +1,58 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "efficient-esmc"
+version = "0.1.0"
+description = "Research code for ESMC-style protein masked language models"
+readme = "README.md"
+requires-python = ">=3.11"
+license = {file = "LICENSE"}
+dependencies = [
+  "numpy>=1.26",
+  "torch>=2.2",
+]
+
+[project.optional-dependencies]
+jax = [
+  "jax>=0.4.30",
+  "jaxlib>=0.4.30",
+]
+esm = [
+  "transformers>=4.57",
+  "huggingface_hub>=0.25",
+]
+data = [
+  "pyarrow>=15",
+]
+test = [
+  "pytest>=8",
+]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+py-modules = [
+  "data",
+  "data_clustered",
+  "data_numpy",
+  "data_packed",
+  "distill",
+  "eval_proteingym",
+  "fp8_te",
+  "models",
+  "models_gemma",
+  "optim",
+  "prepare_clustered",
+  "prepare_uniref",
+  "schedule",
+  "train",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not slow and not gpu'"
+markers = [
+  "slow: requires large downloads or long-running work",
+  "gpu: requires CUDA or a GPU",
+]

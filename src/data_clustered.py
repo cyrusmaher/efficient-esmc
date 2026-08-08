@@ -129,10 +129,12 @@ class ClusteredPackedMLM(PackedMLM):
 def make_clustered_loader(prefix: str, cluster_offsets, cluster_members, batch_size: int,
                           members_per_cluster: int = 8, min_members: int | None = None,
                           max_len: int = 512, mask_rate: float = 0.15, seed: int = 0,
-                          steps: int | None = None, num_workers: int = 0):
+                          steps: int | None = None, num_workers: int = 0,
+                          mask_strategy: str = "mask"):
     """DataLoader over <prefix>.bin/.idx that samples cluster-structured (C clusters x M members)
     homolog sets. Same collate / seq_id / masking as the i.i.d. packed loader."""
-    cfg = PackedConfig(prefix=prefix, max_len=max_len, mask_rate=mask_rate, seed=seed, steps=steps)
+    cfg = PackedConfig(prefix=prefix, max_len=max_len, mask_rate=mask_rate,
+                       mask_strategy=mask_strategy, seed=seed, steps=steps)
     ds = ClusteredPackedMLM(cfg, cluster_offsets, cluster_members,
                             members_per_cluster=members_per_cluster, min_members=min_members)
     return torch.utils.data.DataLoader(

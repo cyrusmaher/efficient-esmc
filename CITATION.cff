@@ -1,0 +1,28 @@
+cff-version: 1.2.0
+title: "efficient-esmc: ESMC distillation, JAX runtime, and protein MLM experiments"
+type: software
+message: "If this repository is useful, please cite it and the upstream ESMC work."
+version: 0.1.0
+date-released: 2026-07-15
+license: MIT
+repository-code: https://github.com/cyrusmaher/efficient-esmc
+abstract: >-
+  Research code and reproducibility records for improving and studying ESMC-style
+  protein masked language models, including a JAX port, cached ESMC-6B distillation,
+  sparse MoE probes, and 4-bit teacher quantization experiments.
+authors:
+  - name: "efficient-esmc contributors"
+keywords:
+  - protein language models
+  - ESMC
+  - knowledge distillation
+  - JAX
+  - quantization
+  - masked language modeling
+references:
+  - type: article
+    title: "Language Modeling Materializes a World Model of Protein Biology"
+    url: https://www.biorxiv.org/content/10.1101/2026.06.03.729735v1
+  - type: software
+    title: "ESM"
+    url: https://github.com/Biohub/esm

@@ -31,6 +31,22 @@ import torch
 # Mirrors models.body_param_count() — keep in sync (test_optim.py guards against drift/leakage).
 #   Gemma arms: body.embed_tokens, body.embed_tokens_per_layer (PLE), mlm_head.
 #   ESMC arm:   embed, sequence_head.
+def _embedding_param_ids(model) -> set:
+    ids = set()
+    body = getattr(model, "body", None)
+    pairs = (
+        (body, "embed_tokens"),
+        (body, "embed_tokens_per_layer"),
+        (model, "embed"),
+    )
+    for owner, name in pairs:
+        mod = getattr(owner, name, None) if owner is not None else None
+        if mod is not None:
+            for p in mod.parameters():
+                ids.add(id(p))
+    return ids
+
+
 def _excluded_param_ids(model) -> set:
     excl = set()
     body = getattr(model, "body", None)
@@ -75,19 +91,51 @@ def build_optimizers(model, cfg):
     adamw_lr, muon_momentum, muon_ns_steps. set_lr_mult(mult) scales every group's lr by `mult`
     off its recorded base_lr (the shared WSD schedule multiplier).
     """
+    no_wd_embeddings = bool(getattr(cfg, "no_weight_decay_embeddings", False))
+    embedding_ids = _embedding_param_ids(model) if no_wd_embeddings else set()
+
     if cfg.optimizer == "adamw":
         # Old base / ablation: a single AdamW over ALL params (fully reproducible).
-        optimizers = [torch.optim.AdamW(model.parameters(), lr=cfg.lr, betas=(0.9, 0.95),
-                                        weight_decay=cfg.weight_decay)]
+        if no_wd_embeddings:
+            wd_params, no_wd_params = [], []
+            for p in model.parameters():
+                if not p.requires_grad:
+                    continue
+                (no_wd_params if id(p) in embedding_ids else wd_params).append(p)
+            groups = []
+            if wd_params:
+                groups.append(dict(params=wd_params, lr=cfg.lr, weight_decay=cfg.weight_decay))
+            if no_wd_params:
+                groups.append(dict(params=no_wd_params, lr=cfg.lr, weight_decay=0.0))
+            optimizers = [torch.optim.AdamW(
+                groups,
+                betas=(0.9, 0.95),
+                eps=1e-8,
+            )]
+        else:
+            optimizers = [torch.optim.AdamW(model.parameters(), lr=cfg.lr, betas=(0.9, 0.95),
+                                            weight_decay=cfg.weight_decay)]
     elif cfg.optimizer == "muon":
         muon_p, adamw_2d, adamw_1d = split_param_groups(model)
         assert muon_p, "no 2D body matrices found for Muon — param split is wrong for this arm"
         muon = torch.optim.Muon(
             muon_p, lr=cfg.muon_lr, momentum=cfg.muon_momentum, nesterov=True,
             weight_decay=cfg.weight_decay, ns_steps=cfg.muon_ns_steps, adjust_lr_fn="original")
+        adamw_2d_decay = [p for p in adamw_2d if id(p) not in embedding_ids]
+        adamw_2d_no_decay = [p for p in adamw_2d if id(p) in embedding_ids]
+        adamw_groups = []
+        if adamw_2d_decay:
+            adamw_groups.append(
+                dict(params=adamw_2d_decay, lr=cfg.adamw_lr, weight_decay=cfg.weight_decay)
+            )
+        if adamw_1d:
+            adamw_groups.append(dict(params=adamw_1d, lr=cfg.adamw_lr, weight_decay=0.0))
+        if adamw_2d_no_decay:
+            adamw_groups.append(
+                dict(params=adamw_2d_no_decay, lr=cfg.adamw_lr, weight_decay=0.0)
+            )
         adamw = torch.optim.AdamW(
-            [dict(params=adamw_2d, lr=cfg.adamw_lr, weight_decay=cfg.weight_decay),
-             dict(params=adamw_1d, lr=cfg.adamw_lr, weight_decay=0.0)],
+            adamw_groups,
             betas=(0.9, 0.95), eps=1e-8)
         optimizers = [muon, adamw]
     else:

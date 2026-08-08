@@ -31,15 +31,21 @@ all trained on the same ~6.3T tokens (4.2M batch × 1.5M steps), 2-stage data cu
    embeddings/PLE/heads/norms; `src/optim.py`), together with **gradient accumulation** to
    effective batch ~256–512 (round-1's batch-12 / 6,144-tok was too noisy). LR re-tuned (sweep
    `--muon_lr`, ~0.02). See docs/METHODS.md §6.
-4. **Sequence selection / dedup** — decouple the two jobs a single 70% threshold conflates
+4. **Single-GPU ESMC-6B distillation (near-term)** — use the largest local teacher
+   (`ESMC_6B_202412` / `esmc_6b`) to cache masked-position logits, then train 150M BF16
+   JAX and PyTorch ESMC-library students on identical cached targets. First gate is pipeline
+   stability, finite CE/KL, decreasing KL, cache hash parity, and dashboard compatibility over
+   smoke tests plus 3h pilots; compare against existing 150M BF16 non-distilled baselines before
+   generating multi-day-scale cache.
+5. **Sequence selection / dedup** — decouple the two jobs a single 70% threshold conflates
    (distributional balance vs preserving within-family comparative signal):
    - n_eff **phylogenetic reweighting** within clusters (keep members, downweight dense clades);
    - **homolog-set conditioning** (PoET-style sequences-of-sequences);
    - revisit threshold + the *within-cluster sampling policy* (paper is ambiguous on it).
-5. **Species / lineage conditioning** — hierarchical taxonomy token + **conditioning dropout**
+6. **Species / lineage conditioning** — hierarchical taxonomy token + **conditioning dropout**
    (CFG-style, steerable, not a crutch). Payoff: variant-effect. Diagnostic: does the gain
    shrink with model scale / sequence length? (tests "already-implicit" hypothesis).
-6. **Codon-aware pretraining (NEW)** — model coding *nucleotides* / codons jointly with AA to
+7. **Codon-aware pretraining (NEW)** — model coding *nucleotides* / codons jointly with AA to
    capture signal the amino-acid sequence discards: **synonymous codon usage** (per-organism
    fingerprint, translational pressure) and the **dN/dS** selection signal. Sources with an
    explicit protein↔CDS mapping: **JGI/IMG** or **ENA** nucleotide CDS; or call genes on Logan.
@@ -48,13 +54,13 @@ all trained on the same ~6.3T tokens (4.2M batch × 1.5M steps), 2-stage data cu
      (a) codon vocabulary (61 sense + stop + specials) instead of AA tokens;
      (b) dual-stream joint AA+codon (shared positions, two heads);
      (c) auxiliary codon-prediction head on an AA backbone.
-   Ties to #5: codon bias *is* a learned per-organism quantity → species + codon reinforce.
+   Ties to #6: codon bias *is* a learned per-organism quantity → species + codon reinforce.
    Costs: ~3× sequence length; noisy metagenomic gene calls; subtle signal. Test small first.
-7. **Objective: mask-rate tuning** — 15%→~30% (ModernBERT) or scheduled; raises supervision
+8. **Objective: mask-rate tuning** — 15%→~30% (ModernBERT) or scheduled; raises supervision
    per residue without more tokens — exactly what a data-limited regime wants. Cheap.
-8. **Throughput: unpadding + sequence packing** (ModernBERT-style) for high length-variance
+9. **Throughput: unpadding + sequence packing** (ModernBERT-style) for high length-variance
    protein batches → more unique passes per FLOP, funds #2.
-9. **Unaligned-homolog cross-attention LM (PoET-style + DeepSeek-efficient) (NEW)** — fix slow
+10. **Unaligned-homolog cross-attention LM (PoET-style + DeepSeek-efficient) (NEW)** — fix slow
    single-sequence MLM by **concatenating K≈8–16 retrieved, unaligned homologs** into one
    query-first sequence-of-sequences and letting cross-attention learn the soft correspondence
    (no MSA). Bidirectional MLM: mask 15% of the query (+ light 5% context denoising), predict
@@ -76,7 +82,11 @@ all trained on the same ~6.3T tokens (4.2M batch × 1.5M steps), 2-stage data cu
   (`~/projects/esm/esm/tokenization`, 33-token vocab). 15% MLM masking; cluster-level sampling
   with n_eff weights + lineage tags; optional codon vocab variant.
 - Eval: **ProteinGym** (variant effect — primary), contact prediction (structure — expect ~null
-  for #4/#5/#6, which *isolates* the fitness signal), pseudoperplexity.
+  for sequence-selection / lineage / codon studies, which *isolates* the fitness signal),
+  pseudoperplexity.
+- Beyond MLM for distillation: ProteinGym masked-marginal scoring, contact/P@L if feasible,
+  cache/teacher reproducibility checks, and downstream score per GPU-hour so lower MLM/KL does
+  not get mistaken for useful biological transfer by itself.
 - Mirror paper's scaling sweep at small scale: ~50M and ~400M (Table S4).
 
 ## Data — see DATA.md for the prioritized download plan.
